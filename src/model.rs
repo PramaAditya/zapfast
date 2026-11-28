@@ -2738,6 +2738,7 @@ pub enum Action {
         first_message: String,
         max_duration_secs: Option<u32>,
         calendar_link: Option<String>,
+        live_monitor: bool,
     },
     /// Clears saved per-contact AI call overrides so future calls use global defaults.
     ClearAiCallContactOverride(ChatId),

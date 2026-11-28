@@ -434,6 +434,7 @@ impl App {
         first_message: String,
         max_duration_secs: Option<u32>,
         calendar_link: Option<String>,
+        live_monitor: bool,
     ) {
         if self.blocklist.contains(&chat) {
             self.toast_error(crate::i18n::gettext(
@@ -488,7 +489,6 @@ impl App {
 
         let generation = crate::calls::next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
-        let live_monitor = self.settings.ai_call.live_monitor_default;
         let config = crate::ai_call::bridge::AiCallLaunchConfig {
             api_key,
             prompt: crate::ai_call::elevenlabs::AiCallPromptConfig {
@@ -843,6 +843,7 @@ impl App {
                 first_message,
                 max_duration_secs,
                 calendar_link,
+                live_monitor,
             } => self.place_ai_call(
                 chat,
                 prospect_name,
@@ -852,6 +853,7 @@ impl App {
                 first_message,
                 max_duration_secs,
                 calendar_link,
+                live_monitor,
             ),
             Action::ClearAiCallContactOverride(chat) => {
                 if self.settings.ai_call.clear_contact_override(&chat) {

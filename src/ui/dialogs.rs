@@ -74,7 +74,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::Labels => 460.0,
                 Dialog::AddGroupMembers(_) => 420.0,
                 Dialog::ConfirmResetInviteLink(_) | Dialog::ConfirmRemoveMember { .. } => 380.0,
-                Dialog::StartAiCall(_) => 420.0,
+                Dialog::StartAiCall(_) => 450.0,
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
@@ -1752,14 +1752,45 @@ fn confirm_remove_member(app: &mut App, ui: &mut egui::Ui, chat: &str, member: &
     );
 }
 
-/// Pre-call modal for launching an ElevenLabs AI voice call, including a
-/// Cold vs Warm check against existing chat history (Gap #6).
+/// Styled input container matching ZapFast's rounded native surfaces.
+fn ai_call_input_frame(palette: &theme::Palette, inside_card: bool) -> Frame {
+    Frame::new()
+        .fill(if inside_card {
+            palette.window
+        } else {
+            palette.surface
+        })
+        .stroke(Stroke::new(1.0, palette.outline))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+}
+
+/// Formats a duration in seconds into a compact human label (e.g. `2m`, `90s`, `5m`).
+fn format_compact_duration(secs: u32) -> String {
+    if secs == 0 {
+        return "No limit".to_owned();
+    }
+    if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Pre-call modal for launching an AI voice call.
+///
+/// Designed around progressive disclosure: the default view surfaces only the
+/// recipient card, a single focused call-goal box, an interactive Live Monitor
+/// toggle, and a compact summary strip for per-contact overrides. Expanding
+/// "Customize call" reveals symmetrically aligned fields for name/company,
+/// duration presets, calendar link, opening line, and custom system prompt.
 fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let palette = app.palette;
     let chat_title = app
         .chat(chat)
         .map(|c| app.chat_title(c))
         .unwrap_or_else(|| chat.to_owned());
+    let avatar_path = app.avatar(chat);
     let has_prior_messages = app
         .chat(chat)
         .is_some_and(|c| c.last.is_some() || c.last_activity > 0);
@@ -1774,6 +1805,8 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     let first_msg_id = egui::Id::new(("ai-call-dialog-first-msg", chat));
     let max_dur_id = egui::Id::new(("ai-call-dialog-max-dur", chat));
     let cal_link_id = egui::Id::new(("ai-call-dialog-cal-link", chat));
+    let monitor_id = egui::Id::new(("ai-call-dialog-monitor", chat));
+    let expanded_id = egui::Id::new(("ai-call-dialog-expanded", chat));
 
     let mut prospect = ui.data_mut(|d| {
         d.get_temp::<String>(prospect_id).unwrap_or_else(|| {
@@ -1823,54 +1856,100 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
             app.settings.ai_call.effective_calendar_link(chat).to_owned()
         })
     });
+    let mut live_monitor = ui.data_mut(|d| {
+        d.get_temp::<bool>(monitor_id)
+            .unwrap_or(app.settings.ai_call.live_monitor_default)
+    });
+    let mut expanded = ui.data_mut(|d| d.get_temp::<bool>(expanded_id).unwrap_or(false));
 
-    title(ui, app, "Start AI Voice Call (ElevenLabs)");
+    // 1. Clean native header (matches Create Poll dialog)
     ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            format!("Contact: {chat_title}"),
-            theme::medium(13.0),
-            palette.secondary,
-        );
-        if has_saved {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::soft_button(ui, &palette, None, "Reset to global", false).clicked() {
-                    ui.data_mut(|d| {
-                        d.remove_temp::<String>(prospect_id);
-                        d.remove_temp::<String>(company_id);
-                        d.remove_temp::<String>(note_id);
-                        d.remove_temp::<String>(prompt_id);
-                        d.remove_temp::<String>(first_msg_id);
-                        d.remove_temp::<String>(max_dur_id);
-                        d.remove_temp::<String>(cal_link_id);
+        theme::icon(ui, Icon::PhoneOutgoing, 20.0, palette.accent);
+        ui.add_space(2.0);
+        theme::text(ui, "AI Voice Call", theme::bold(18.0), palette.text);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::icon_button(
+                ui,
+                Icon::X,
+                16.0,
+                palette.secondary,
+                palette.text,
+                &crate::i18n::gettext(app.locale, "Close"),
+            )
+            .clicked()
+            {
+                app.actions.push(Action::CloseDialog);
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+
+    // 2. Recipient card: avatar + name + warm/cold status + one-click Reset
+    Frame::new()
+        .fill(palette.surface)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                super::widgets::avatar(
+                    ui,
+                    &palette,
+                    &chat_title,
+                    chat,
+                    36.0,
+                    avatar_path.as_deref(),
+                );
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    theme::text(ui, &chat_title, theme::semibold(14.0), palette.text);
+                    let subtitle = match (has_prior_messages, has_saved) {
+                        (true, true) => "Prior chat history · Saved overrides",
+                        (true, false) => "Prior chat history",
+                        (false, true) => "Cold call (0 messages) · Saved overrides",
+                        (false, false) => "Cold call · 0 prior messages",
+                    };
+                    let sub_color = if !has_prior_messages {
+                        palette.danger
+                    } else if has_saved {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    };
+                    theme::text(ui, subtitle, theme::regular(12.0), sub_color);
+                });
+                if has_saved {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::soft_button(ui, &palette, None, "Reset", false).clicked() {
+                            ui.data_mut(|d| {
+                                d.remove_temp::<String>(prospect_id);
+                                d.remove_temp::<String>(company_id);
+                                d.remove_temp::<String>(note_id);
+                                d.remove_temp::<String>(prompt_id);
+                                d.remove_temp::<String>(first_msg_id);
+                                d.remove_temp::<String>(max_dur_id);
+                                d.remove_temp::<String>(cal_link_id);
+                            });
+                            app.actions
+                                .push(Action::ClearAiCallContactOverride(chat.to_owned()));
+                        }
                     });
-                    app.actions
-                        .push(Action::ClearAiCallContactOverride(chat.to_owned()));
                 }
             });
-        }
-    });
-    if has_saved {
-        theme::text(
-            ui,
-            "Loaded saved overrides for this contact (updates automatically when you call).",
-            theme::regular(11.5),
-            palette.accent,
-        );
-    }
+        });
 
     if !has_prior_messages {
-        ui.add_space(4.0);
         Frame::new()
-            .fill(palette.danger.linear_multiply(0.14))
-            .stroke(Stroke::new(1.0, palette.danger))
+            .fill(palette.danger.linear_multiply(0.10))
+            .stroke(Stroke::new(1.0, palette.danger.linear_multiply(0.45)))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 theme::paragraph(
                     ui,
-                    "Cold call warning: 0 prior messages with this contact. Sending a brief intro chat message first reduces WhatsApp spam/ban risk.",
-                    theme::medium(12.5),
+                    "Tip: Send a short intro message before cold calling to lower WhatsApp spam risk.",
+                    theme::regular(12.0),
                     palette.danger,
                 );
             });
@@ -1882,168 +1961,349 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         .flatten()
         .is_some();
     if !agent_configured || !key_configured {
-        ui.add_space(4.0);
         Frame::new()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0, palette.outline))
+            .fill(palette.danger.linear_multiply(0.10))
+            .stroke(Stroke::new(1.0, palette.danger.linear_multiply(0.45)))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 theme::paragraph(
                     ui,
-                    "ElevenLabs API key or Agent ID is missing. Configure both under Settings -> AI Voice Call (ElevenLabs).",
-                    theme::regular(12.5),
+                    "Set your ElevenLabs API key and Agent ID in Settings -> AI Voice Call first.",
+                    theme::regular(12.0),
                     palette.danger,
                 );
             });
     }
 
-    ui.add_space(6.0);
-    egui::ScrollArea::vertical()
-        .max_height(360.0)
+    ui.add_space(4.0);
+
+    // 3. Primary focused field: What should the AI say or do?
+    theme::text(
+        ui,
+        "What should the AI say or do?",
+        theme::medium(13.0),
+        palette.secondary,
+    );
+    ai_call_input_frame(&palette, false).show(ui, |ui| {
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut note)
+                .id(note_id)
+                .frame(Frame::NONE)
+                .desired_rows(3)
+                .hint_text("e.g. Confirm package pickup time, or ask for a 15-min intro meeting")
+                .font(theme::regular(13.5))
+                .text_color(palette.text)
+                .desired_width(f32::INFINITY),
+        );
+        if ui.memory(|m| m.focused().is_none()) {
+            edit.request_focus();
+        }
+        if edit.changed() {
+            ui.data_mut(|d| d.insert_temp(note_id, note.clone()));
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // 4. Unified controls card: interactive Live Monitor toggle + progressive Customize drawer
+    let active_dur = max_duration_str
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(app.settings.ai_call.max_call_duration_secs);
+    let mut summary_parts = vec![format!("{} limit", format_compact_duration(active_dur))];
+    if !system_prompt.trim().is_empty() {
+        summary_parts.push("Custom prompt".to_owned());
+    }
+    if !first_message.trim().is_empty() {
+        summary_parts.push("Custom greeting".to_owned());
+    }
+    if !calendar_link.trim().is_empty() {
+        summary_parts.push("Calendar link".to_owned());
+    }
+    let summary_text = summary_parts.join(" · ");
+
+    Frame::new()
+        .fill(palette.surface)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            theme::text(ui, "Contact / prospect name", theme::semibold(12.0), palette.text);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut prospect)
-                        .font(theme::regular(13.0))
-                        .text_color(palette.text)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(prospect_id, prospect.clone()));
-            }
+            ui.spacing_mut().item_spacing.y = 8.0;
 
-            ui.add_space(4.0);
-            theme::text(ui, "Company / context (optional)", theme::semibold(12.0), palette.text);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut company)
-                        .hint_text("e.g. PT Contoh Nusantara")
-                        .font(theme::regular(13.0))
-                        .text_color(palette.text)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(company_id, company.clone()));
-            }
-
-            ui.add_space(4.0);
-            theme::text(ui, "Call objective / note", theme::semibold(12.0), palette.text);
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut note)
-                        .desired_rows(2)
-                        .hint_text("e.g. Confirm package pickup time or book a 15-min meeting")
-                        .font(theme::regular(13.0))
-                        .text_color(palette.text)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(note_id, note.clone()));
-            }
-
-            ui.add_space(4.0);
-            theme::text(
-                ui,
-                "System prompt override (optional, blank = agent default)",
-                theme::semibold(12.0),
-                palette.text,
-            );
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut system_prompt)
-                        .desired_rows(2)
-                        .hint_text("Leave blank to use ElevenLabs agent default prompt")
-                        .font(theme::regular(12.5))
-                        .text_color(palette.text)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(prompt_id, system_prompt.clone()));
-            }
-
-            ui.add_space(4.0);
-            theme::text(
-                ui,
-                "First message override (optional, blank = agent default)",
-                theme::semibold(12.0),
-                palette.text,
-            );
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut first_message)
-                        .hint_text("e.g. Halo Pak Budi, boleh minta waktunya sebentar?")
-                        .font(theme::regular(12.5))
-                        .text_color(palette.text)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
-                ui.data_mut(|d| d.insert_temp(first_msg_id, first_message.clone()));
-            }
-
-            ui.add_space(4.0);
+            // Row 1: Interactive Live Monitor switch
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    theme::text(ui, "Live Monitor", theme::medium(13.0), palette.text);
                     theme::text(
                         ui,
-                        format!(
-                            "Max duration (secs, global: {})",
-                            app.settings.ai_call.max_call_duration_secs
-                        ),
-                        theme::semibold(12.0),
-                        palette.text,
+                        "Hear both sides · take over with your mic anytime",
+                        theme::regular(11.5),
+                        palette.secondary,
                     );
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut max_duration_str)
-                                .font(theme::regular(12.5))
-                                .text_color(palette.text)
-                                .desired_width(120.0),
-                        )
-                        .changed()
-                    {
-                        ui.data_mut(|d| d.insert_temp(max_dur_id, max_duration_str.clone()));
-                    }
                 });
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    theme::text(
-                        ui,
-                        "Calendar link override",
-                        theme::semibold(12.0),
-                        palette.text,
-                    );
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut calendar_link)
-                                .hint_text("https://cal.com/...")
-                                .font(theme::regular(12.5))
-                                .text_color(palette.text)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
-                    {
-                        ui.data_mut(|d| d.insert_temp(cal_link_id, calendar_link.clone()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if super::widgets::switch(ui, &palette, &mut live_monitor).changed() {
+                        ui.data_mut(|d| d.insert_temp(monitor_id, live_monitor));
                     }
                 });
             });
+
+            // Subtle hairline divider
+            let (div_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(div_rect, 0.0, palette.outline.linear_multiply(0.7));
+
+            // Row 2: Collapsible Customize Call disclosure header
+            let toggle_resp = ui
+                .horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        theme::text(ui, "Customize call", theme::medium(13.0), palette.text);
+                        theme::text(ui, &summary_text, theme::regular(11.5), palette.secondary);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let chevron = if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        theme::icon(ui, chevron, 16.0, palette.secondary);
+                    });
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if toggle_resp.clicked() {
+                expanded = !expanded;
+                ui.data_mut(|d| d.insert_temp(expanded_id, expanded));
+            }
+
+            if expanded {
+                ui.add_space(2.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ai-call-customize-scroll")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        // Symmetric 2-column row: Call as (name) | Company / context
+                        let half_w = ((ui.available_width() - 10.0) * 0.5).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(vec2(half_w, 0.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    theme::text(
+                                        ui,
+                                        "Call as (name)",
+                                        theme::medium(12.0),
+                                        palette.secondary,
+                                    );
+                                    ai_call_input_frame(&palette, true).show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut prospect)
+                                                    .frame(Frame::NONE)
+                                                    .font(theme::regular(13.0))
+                                                    .text_color(palette.text)
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            ui.data_mut(|d| {
+                                                d.insert_temp(prospect_id, prospect.clone());
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(10.0);
+                            ui.allocate_ui(vec2(half_w, 0.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    theme::text(
+                                        ui,
+                                        "Company / context",
+                                        theme::medium(12.0),
+                                        palette.secondary,
+                                    );
+                                    ai_call_input_frame(&palette, true).show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut company)
+                                                    .frame(Frame::NONE)
+                                                    .hint_text("Optional")
+                                                    .font(theme::regular(13.0))
+                                                    .text_color(palette.text)
+                                                    .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            ui.data_mut(|d| {
+                                                d.insert_temp(company_id, company.clone());
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        });
+
+                        // Max duration: quick preset chips + compact custom seconds box
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.horizontal(|ui| {
+                                theme::text(
+                                    ui,
+                                    "Max duration",
+                                    theme::medium(12.0),
+                                    palette.secondary,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::text(
+                                        ui,
+                                        format!(
+                                            "Default: {}",
+                                            format_compact_duration(
+                                                app.settings.ai_call.max_call_duration_secs
+                                            )
+                                        ),
+                                        theme::regular(11.5),
+                                        palette.secondary,
+                                    );
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (label, secs) in
+                                    [("1m", 60_u32), ("2m", 120), ("3m", 180), ("5m", 300)]
+                                {
+                                    let selected = active_dur == secs;
+                                    if theme::soft_button(ui, &palette, None, label, selected)
+                                        .clicked()
+                                    {
+                                        max_duration_str = secs.to_string();
+                                        ui.data_mut(|d| {
+                                            d.insert_temp(max_dur_id, max_duration_str.clone());
+                                        });
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::text(ui, "sec", theme::regular(12.0), palette.secondary);
+                                    ai_call_input_frame(&palette, true).show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut max_duration_str)
+                                                    .frame(Frame::NONE)
+                                                    .font(theme::regular(12.5))
+                                                    .text_color(palette.text)
+                                                    .desired_width(48.0),
+                                            )
+                                            .changed()
+                                        {
+                                            ui.data_mut(|d| {
+                                                d.insert_temp(
+                                                    max_dur_id,
+                                                    max_duration_str.clone(),
+                                                );
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        });
+
+                        // Full-width Calendar link (never cramped!)
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            theme::text(
+                                ui,
+                                "Calendar link",
+                                theme::medium(12.0),
+                                palette.secondary,
+                            );
+                            ai_call_input_frame(&palette, true).show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut calendar_link)
+                                            .frame(Frame::NONE)
+                                            .hint_text("https://cal.com/...")
+                                            .font(theme::regular(13.0))
+                                            .text_color(palette.text)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(cal_link_id, calendar_link.clone());
+                                    });
+                                }
+                            });
+                        });
+
+                        // Opening line override
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            theme::text(
+                                ui,
+                                "Opening line",
+                                theme::medium(12.0),
+                                palette.secondary,
+                            );
+                            ai_call_input_frame(&palette, true).show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut first_message)
+                                            .frame(Frame::NONE)
+                                            .hint_text("Leave blank to use default greeting")
+                                            .font(theme::regular(13.0))
+                                            .text_color(palette.text)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(first_msg_id, first_message.clone());
+                                    });
+                                }
+                            });
+                        });
+
+                        // System prompt override
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            theme::text(
+                                ui,
+                                "System prompt",
+                                theme::medium(12.0),
+                                palette.secondary,
+                            );
+                            ai_call_input_frame(&palette, true).show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::multiline(&mut system_prompt)
+                                            .frame(Frame::NONE)
+                                            .desired_rows(2)
+                                            .hint_text("Leave blank to use agent default prompt")
+                                            .font(theme::regular(12.5))
+                                            .text_color(palette.text)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(prompt_id, system_prompt.clone());
+                                    });
+                                }
+                            });
+                        });
+                    });
+            }
         });
 
-    ui.add_space(4.0);
-    let monitor_text = if app.settings.ai_call.live_monitor_default {
-        "Live Monitor: ON (you will hear both sides; click Takeover anytime)"
-    } else {
-        "Live Monitor: OFF (can be toggled ON during the call)"
-    };
-    theme::text(ui, monitor_text, theme::regular(12.0), palette.secondary);
+    ui.add_space(6.0);
 
-    ui.add_space(10.0);
+    // 5. Clean action footer
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let can_start = agent_configured && key_configured;
@@ -2069,6 +2329,7 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                     first_message,
                     max_duration_secs: parsed_max_duration,
                     calendar_link: (!cal_trimmed.is_empty()).then_some(cal_trimmed),
+                    live_monitor,
                 });
             }
             if theme::pill_button(ui, &palette, "Cancel", false).clicked() {
