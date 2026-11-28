@@ -1216,7 +1216,7 @@ pub async fn run(
                     Some(rx) => rx.recv().await.ok(),
                     None => std::future::pending().await,
                 }
-            } => worker.emit_ai_call(ai_update),
+            } => worker.emit_ai_call(ai_update).await,
             _ = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,

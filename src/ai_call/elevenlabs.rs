@@ -65,7 +65,9 @@ pub enum AiSessionEvent {
         name: String,
         parameters: Value,
     },
-    /// The session ended or encountered a fatal error.
+    /// ElevenLabs ended the conversation cleanly (e.g. via `end_call`).
+    EndedCleanly,
+    /// The session encountered a fatal error or unexpected disconnect.
     Disconnected(String),
 }
 
@@ -109,31 +111,39 @@ pub struct ElevenLabsSession {
 }
 
 impl ElevenLabsSession {
-    /// Spawns the background WebSocket session and returns channels immediately.
+    /// Spawns a live ElevenLabs Conversational AI session in the background.
     pub fn spawn(api_key: Zeroizing<String>, config: AiCallPromptConfig) -> Self {
-        // Bounded to absorb brief WS stalls without ever blocking the VoIP engine.
         let (audio_tx, audio_rx) = async_channel::bounded::<Vec<i16>>(16);
         let (tool_result_tx, tool_result_rx) = async_channel::bounded::<ToolResult>(8);
-        let (events_tx, events_rx) = async_channel::bounded::<AiSessionEvent>(64);
+        let (events_tx, events_rx) = async_channel::bounded::<AiSessionEvent>(32);
         let (cancel, cancel_rx) = watch::channel(false);
 
         tokio::spawn(async move {
-            let reason = match run_session(
+            match run_session(
                 api_key,
                 config,
                 audio_rx,
                 tool_result_rx,
                 events_tx.clone(),
-                cancel_rx,
+                cancel_rx.clone(),
             )
             .await
             {
-                Ok(()) => "Session closed".to_owned(),
-                Err(error) => error.to_string(),
-            };
-            let _ = events_tx.send(AiSessionEvent::Disconnected(reason)).await;
+                Ok(()) => {
+                    // Only emit EndedCleanly when the server ended the call (not local cancel/Takeover).
+                    if !*cancel_rx.borrow() {
+                        let _ = events_tx.send(AiSessionEvent::EndedCleanly).await;
+                    }
+                }
+                Err(error) => {
+                    if !*cancel_rx.borrow() {
+                        let _ = events_tx
+                            .send(AiSessionEvent::Disconnected(error.to_string()))
+                            .await;
+                    }
+                }
+            }
         });
-
         Self {
             audio_tx,
             tool_result_tx,
@@ -474,8 +484,23 @@ async fn run_session(
                 match incoming {
                     Some(Ok(msg)) => {
                         if msg.is_close() {
-                            log::info!("[AI-CALL] ElevenLabs closed WebSocket cleanly");
-                            return Ok(());
+                            let close_info = msg.as_close();
+                            match close_info {
+                                None => {
+                                    log::info!("[AI-CALL] ElevenLabs closed WebSocket cleanly");
+                                    return Ok(());
+                                }
+                                Some((code, reason)) => {
+                                    let raw = u16::from(code);
+                                    if raw == 1000 || raw == 1001 {
+                                        log::info!(
+                                            "[AI-CALL] ElevenLabs closed cleanly (code={raw} reason={reason})"
+                                        );
+                                        return Ok(());
+                                    }
+                                    bail!("ElevenLabs closed WebSocket (code {raw}: {reason})");
+                                }
+                            }
                         }
                         if msg.is_ping() {
                             let _ = ws.send(Message::pong(msg.into_payload())).await;

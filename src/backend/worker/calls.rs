@@ -390,8 +390,13 @@ impl Worker {
         }
     }
 
-    pub(super) fn emit_ai_call(&self, update: crate::ai_call::bridge::AiCallUpdate) {
+    pub(super) async fn emit_ai_call(&mut self, update: crate::ai_call::bridge::AiCallUpdate) {
+        let should_hangup = update.auto_hangup;
         self.emit(Event::AiCall(Some(Box::new(update))));
+        if should_hangup {
+            log::info!("[AI-CALL] agent ended call cleanly; hanging up WhatsApp call");
+            self.hangup_call().await;
+        }
     }
 
     /// Starts a call in the group `chat`, which the window is already showing as placing under

@@ -69,6 +69,9 @@ pub struct AiCallUpdate {
     pub mode: AiCallControlMode,
     pub live_monitor: bool,
     pub connected: bool,
+    /// True once the ElevenLabs agent ended the call cleanly (`end_call`) and
+    /// final farewell audio finished draining, requesting WhatsApp hangup.
+    pub auto_hangup: bool,
     pub ai_speaking: bool,
     pub prospect_name: String,
     pub company: String,
@@ -165,6 +168,7 @@ impl AiCallBridge {
             company: config.prompt.company.clone(),
             error: None,
             transcript: Vec::new(),
+            auto_hangup: false,
         };
 
         let shared = Arc::new(SharedState {
@@ -560,12 +564,53 @@ async fn elevenlabs_event_loop(
                         push_transcript(&shared, TranscriptSpeaker::Ai, text);
                     }
                     AiSessionEvent::ToolCall { call_id, name, parameters: _ } => {
+
                         // Gap #5: acknowledge tool call from memory in <50 ms so agent never stalls.
                         let _ = tool_result_tx.try_send(crate::ai_call::elevenlabs::ToolResult {
                             tool_call_id: call_id,
                             result: serde_json::json!({ "ok": true, "tool": name }).to_string(),
                             is_error: false,
                         });
+                    }
+                    AiSessionEvent::EndedCleanly => {
+                        if shared.mode() == AiCallControlMode::AiActive {
+                            log::info!(
+                                "[AI-CALL] ElevenLabs ended cleanly; draining farewell audio before auto-hangup"
+                            );
+                            // Wait up to 4s for any remaining farewell speech in ai_queue to finish playing.
+                            let drain_deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(4);
+                            loop {
+                                if *shutdown_rx.borrow()
+                                    || shared.mode() == AiCallControlMode::HumanTakeover
+                                {
+                                    return;
+                                }
+                                let empty = shared
+                                    .ai_queue
+                                    .lock()
+                                    .map(|q| q.is_empty())
+                                    .unwrap_or(true);
+                                if empty || tokio::time::Instant::now() >= drain_deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                            }
+                            // Give the final 60 ms VoIP frame a short tail to reach the peer.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            if *shutdown_rx.borrow()
+                                || shared.mode() == AiCallControlMode::HumanTakeover
+                            {
+                                return;
+                            }
+                            if let Ok(mut snap) = shared.snapshot.lock() {
+                                snap.connected = false;
+                                snap.ai_speaking = false;
+                                snap.auto_hangup = true;
+                            }
+                            shared.publish();
+                        }
+                        return;
                     }
                     AiSessionEvent::Disconnected(reason) => {
                         if shared.mode() == AiCallControlMode::AiActive {
@@ -680,5 +725,51 @@ mod tests {
         }
         assert_eq!(received, Some(human_frame));
         bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ended_cleanly_drains_queue_and_requests_auto_hangup() {
+        let (updates_tx, updates_rx) = async_channel::bounded::<AiCallUpdate>(8);
+        let (events_tx, events_rx) = async_channel::bounded::<AiSessionEvent>(4);
+        let (tool_tx, _tool_rx) = async_channel::bounded(4);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(SharedState {
+            mode: AtomicU8::new(MODE_AI_ACTIVE),
+            live_monitor: AtomicBool::new(false),
+            activated: AtomicBool::new(true),
+            ai_queue: Mutex::new(VecDeque::new()),
+            latest_ai_frame: Mutex::new(None),
+            el_audio_tx: Mutex::new(None),
+            el_session: Mutex::new(None),
+            snapshot: Mutex::new(AiCallUpdate {
+                generation: 9,
+                mode: AiCallControlMode::AiActive,
+                live_monitor: false,
+                connected: true,
+                ai_speaking: false,
+                prospect_name: "Test".into(),
+                company: String::new(),
+                error: None,
+                transcript: Vec::new(),
+                auto_hangup: false,
+            }),
+            updates_tx,
+        });
+
+        let task = tokio::spawn(elevenlabs_event_loop(
+            Arc::clone(&shared),
+            events_rx,
+            tool_tx,
+            0,
+            shutdown_rx,
+        ));
+        events_tx.send(AiSessionEvent::EndedCleanly).await.unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(2), updates_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(update.auto_hangup);
+        assert!(update.error.is_none());
+        task.await.unwrap();
     }
 }

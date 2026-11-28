@@ -485,6 +485,7 @@ impl App {
             company,
             error: None,
             transcript: Vec::new(),
+            auto_hangup: false,
         });
         let placing = CallUpdate::placing(generation, chat.to_string(), false);
         self.handle_call_update(placing);
