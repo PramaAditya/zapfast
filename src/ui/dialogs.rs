@@ -2089,63 +2089,54 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                         ui.spacing_mut().item_spacing.y = 8.0;
 
                         // Symmetric 2-column row: Call as (name) | Company / context
-                        let half_w = ((ui.available_width() - 10.0) * 0.5).max(120.0);
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(vec2(half_w, 0.0), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    theme::text(
-                                        ui,
-                                        "Call as (name)",
-                                        theme::medium(12.0),
-                                        palette.secondary,
-                                    );
-                                    ai_call_input_frame(&palette, true).show(ui, |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut prospect)
-                                                    .frame(Frame::NONE)
-                                                    .font(theme::regular(13.0))
-                                                    .text_color(palette.text)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed()
-                                        {
-                                            ui.data_mut(|d| {
-                                                d.insert_temp(prospect_id, prospect.clone());
-                                            });
-                                        }
+                        ui.columns(2, |cols| {
+                            cols[0].spacing_mut().item_spacing.y = 4.0;
+                            theme::text(
+                                &mut cols[0],
+                                "Call as (name)",
+                                theme::medium(12.0),
+                                palette.secondary,
+                            );
+                            ai_call_input_frame(&palette, true).show(&mut cols[0], |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut prospect)
+                                            .frame(Frame::NONE)
+                                            .font(theme::regular(13.0))
+                                            .text_color(palette.text)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(prospect_id, prospect.clone());
                                     });
-                                });
+                                }
                             });
-                            ui.add_space(10.0);
-                            ui.allocate_ui(vec2(half_w, 0.0), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    theme::text(
-                                        ui,
-                                        "Company / context",
-                                        theme::medium(12.0),
-                                        palette.secondary,
-                                    );
-                                    ai_call_input_frame(&palette, true).show(ui, |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut company)
-                                                    .frame(Frame::NONE)
-                                                    .hint_text("Optional")
-                                                    .font(theme::regular(13.0))
-                                                    .text_color(palette.text)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed()
-                                        {
-                                            ui.data_mut(|d| {
-                                                d.insert_temp(company_id, company.clone());
-                                            });
-                                        }
+
+                            cols[1].spacing_mut().item_spacing.y = 4.0;
+                            theme::text(
+                                &mut cols[1],
+                                "Company / context",
+                                theme::medium(12.0),
+                                palette.secondary,
+                            );
+                            ai_call_input_frame(&palette, true).show(&mut cols[1], |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut company)
+                                            .frame(Frame::NONE)
+                                            .hint_text("Optional")
+                                            .font(theme::regular(13.0))
+                                            .text_color(palette.text)
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(company_id, company.clone());
                                     });
-                                });
+                                }
                             });
                         });
 
