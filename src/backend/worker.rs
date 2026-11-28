@@ -1117,6 +1117,10 @@ pub async fn run(
             .call
             .as_ref()
             .and_then(|runtime| runtime.frames.clone());
+        let mut ai_call_updates = worker
+            .call
+            .as_ref()
+            .and_then(|runtime| runtime.ai_updates.clone());
         tokio::select! {
             command = inbox.recv() => {
                 match command {
@@ -1207,6 +1211,12 @@ pub async fn run(
                     None => std::future::pending().await,
                 }
             } => worker.call_frame(tick),
+            Some(ai_update) = async {
+                match ai_call_updates.as_mut() {
+                    Some(rx) => rx.recv().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => worker.emit_ai_call(ai_update),
             _ = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
@@ -7222,6 +7232,14 @@ impl Worker {
                 generation,
                 cancel,
             } => self.start_call(chat, video, generation, cancel).await,
+            Command::StartAiCall {
+                chat,
+                generation,
+                cancel,
+                config,
+            } => self.start_ai_call(chat, generation, cancel, config).await,
+            Command::SetAiMonitor(enabled) => self.set_ai_monitor(enabled),
+            Command::TakeoverAiCall => self.takeover_ai_call(),
             Command::JoinCallLink {
                 token,
                 video,

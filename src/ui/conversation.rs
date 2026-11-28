@@ -902,6 +902,28 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 app.actions.push(Action::StartVideoCall(chat.id.clone()));
                             }
                         }
+                        if !call_here && !chat.is_group() {
+                            if palette.vibrant() {
+                                ui.add_space(BUTTON_GAP);
+                            }
+                            let ai_glass = ui.painter().add(egui::Shape::Noop);
+                            let ai_btn = theme::icon_button(
+                                ui,
+                                Icon::PhoneOutgoing,
+                                18.0,
+                                palette.accent,
+                                palette.text,
+                                "AI Voice Call (ElevenLabs)",
+                            );
+                            if palette.vibrant() {
+                                ui.painter()
+                                    .set(ai_glass, glass_button(&palette, ai_btn.rect));
+                            }
+                            if ai_btn.clicked() {
+                                app.actions
+                                    .push(Action::ShowDialog(Dialog::StartAiCall(chat.id.clone())));
+                            }
+                        }
                     }
                     let searching = app.chat_search_open;
                     if !folded {

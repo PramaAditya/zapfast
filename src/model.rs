@@ -2565,6 +2565,8 @@ pub enum Dialog {
         chat: ChatId,
         member: ChatId,
     },
+    /// Pre-call confirmation & context editor for an ElevenLabs AI voice call.
+    StartAiCall(ChatId),
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -2726,6 +2728,17 @@ pub enum Action {
     StartCall(ChatId),
     /// Starts a video call with the chat: the person, or everyone in a group.
     StartVideoCall(ChatId),
+    /// Starts an AI-driven 1:1 voice call bridged to ElevenLabs Agents.
+    StartAiCall {
+        chat: ChatId,
+        prospect_name: String,
+        company: String,
+        note: String,
+    },
+    /// Toggles Live Monitor (local speaker playback) on an active AI call.
+    SetAiMonitor(bool),
+    /// Switches an active AI call immediately to the user's physical microphone.
+    TakeoverAiCall,
     /// Picks a call history row on the Calls page: its chat opens beside the
     /// list at the call, with the chat's own call buttons in its header.
     /// Carries the row's first call, which picks the row out.

@@ -120,6 +120,13 @@ pub fn strip(app: &mut App, ui: &mut egui::Ui) {
                 let icon = if call.video { Icon::Video } else { Icon::Phone };
                 theme::icon(ui, icon, 15.0, palette.on_accent);
                 theme::text(ui, peer, theme::semibold(13.0), palette.on_accent);
+                if let Some(ai) = app.ai_call.as_ref() {
+                    let badge = match ai.mode {
+                        crate::ai_call::bridge::AiCallControlMode::AiActive => "[AI]",
+                        crate::ai_call::bridge::AiCallControlMode::HumanTakeover => "[Takeover]",
+                    };
+                    theme::text(ui, badge, theme::bold(12.5), palette.on_accent);
+                }
                 theme::text(ui, status, theme::medium(13.0), palette.on_accent);
                 if !call.phase.is_live() {
                     return;
@@ -231,6 +238,9 @@ fn live(
                 );
             }
             notes(ui, locale, call, palette);
+            if let Some(ai) = app.ai_call.clone() {
+                ai_call_panel(ui, app, call, &ai, palette);
+            }
         });
     } else {
         // Over a picture, the name and the length sit on a plate of their own,
@@ -531,7 +541,23 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
                 palette.text,
             )
         };
-        if control(ui, icon, fill, tint, &tip, call.phase.is_connected()).clicked() {
+        let ai_driving = app.ai_call.as_ref().is_some_and(|ai| {
+            ai.mode == crate::ai_call::bridge::AiCallControlMode::AiActive
+        });
+        if control(
+            ui,
+            icon,
+            fill,
+            tint,
+            if ai_driving {
+                "Mic managed by AI (click Takeover to speak)"
+            } else {
+                &tip
+            },
+            call.phase.is_connected() && !ai_driving,
+        )
+        .clicked()
+        {
             app.actions.push(Action::SetCallMuted(!call.muted));
         }
 
@@ -587,6 +613,149 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         {
             app.actions.push(Action::HangupCall);
         }
+    }
+}
+
+/// Draws AI status pill, Live Monitor toggle, Takeover button, error recovery
+/// banner, and live transcript for an ElevenLabs AI-driven call.
+fn ai_call_panel(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    ai: &crate::ai_call::bridge::AiCallUpdate,
+    palette: &Palette,
+) {
+    use crate::ai_call::bridge::{AiCallControlMode, TranscriptSpeaker};
+
+    ui.add_space(10.0);
+    let (pill_label, pill_color) = match ai.mode {
+        AiCallControlMode::HumanTakeover => ("Human Takeover (Your Mic Live)", palette.accent),
+        AiCallControlMode::AiActive => {
+            if call.phase != CallPhase::Active {
+                ("AI Standing By (Starts on Answer)", palette.secondary)
+            } else if !ai.connected {
+                ("AI Connecting to ElevenLabs...", palette.secondary)
+            } else if ai.ai_speaking {
+                ("AI Speaking", palette.accent)
+            } else {
+                ("AI Listening", palette.accent)
+            }
+        }
+    };
+    Frame::new()
+        .fill(pill_color.linear_multiply(0.16))
+        .stroke(egui::Stroke::new(1.0, pill_color))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            theme::text(ui, pill_label, theme::semibold(12.5), pill_color);
+        });
+
+    if let Some(error) = &ai.error {
+        ui.add_space(6.0);
+        Frame::new()
+            .fill(palette.danger.linear_multiply(0.14))
+            .stroke(egui::Stroke::new(1.0, palette.danger))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                theme::text(ui, error, theme::medium(12.5), palette.danger);
+            });
+    }
+
+    if call.phase.is_live() && ai.mode == AiCallControlMode::AiActive {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let monitor_label = if ai.live_monitor {
+                "Live Monitor: ON"
+            } else {
+                "Live Monitor: OFF"
+            };
+            let monitor_icon = if ai.live_monitor {
+                Icon::Volume2
+            } else {
+                Icon::VolumeX
+            };
+            if theme::soft_button(
+                ui,
+                palette,
+                Some(monitor_icon),
+                monitor_label,
+                ai.live_monitor,
+            )
+            .clicked()
+            {
+                app.actions.push(Action::SetAiMonitor(!ai.live_monitor));
+            }
+            ui.add_space(8.0);
+            let takeover_fill = if ai.error.is_some() {
+                palette.danger
+            } else {
+                palette.accent
+            };
+            let takeover = ui.add(
+                egui::Button::new(
+                    egui::RichText::new("Takeover Mic")
+                        .font(theme::semibold(13.0))
+                        .color(Color32::WHITE),
+                )
+                .fill(takeover_fill)
+                .corner_radius(CornerRadius::same(14))
+                .min_size(vec2(124.0, 32.0)),
+            );
+            if takeover
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Switch immediately from ElevenLabs AI to your physical microphone")
+                .clicked()
+            {
+                app.actions.push(Action::TakeoverAiCall);
+            }
+        });
+    }
+
+    if !ai.transcript.is_empty() || (call.phase == CallPhase::Active && ai.connected) {
+        ui.add_space(12.0);
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(egui::Stroke::new(1.0, palette.outline))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_max_width(480.0);
+                ui.set_min_width(300.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ai-call-live-transcript")
+                    .max_height(140.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            if ai.transcript.is_empty() {
+                                theme::text(
+                                    ui,
+                                    "Live transcript will appear here once speech begins...",
+                                    theme::regular(12.0),
+                                    palette.secondary,
+                                );
+                            } else {
+                                for turn in &ai.transcript {
+                                    let (who, color) = match turn.speaker {
+                                        TranscriptSpeaker::Peer => ("Peer:", palette.text),
+                                        TranscriptSpeaker::Ai => ("AI:", palette.accent),
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        theme::text(ui, who, theme::semibold(12.0), color);
+                                        theme::text(
+                                            ui,
+                                            &turn.text,
+                                            theme::regular(12.5),
+                                            palette.text,
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                    });
+            });
     }
 }
 

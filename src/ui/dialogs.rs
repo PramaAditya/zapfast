@@ -74,6 +74,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::Labels => 460.0,
                 Dialog::AddGroupMembers(_) => 420.0,
                 Dialog::ConfirmResetInviteLink(_) | Dialog::ConfirmRemoveMember { .. } => 380.0,
+                Dialog::StartAiCall(_) => 420.0,
             });
             ui.spacing_mut().item_spacing.y = 8.0;
             match dialog {
@@ -143,6 +144,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmRemoveMember { chat, member } => {
                     confirm_remove_member(app, ui, &chat, &member)
                 }
+                Dialog::StartAiCall(chat) => start_ai_call_dialog(app, ui, &chat),
             }
         });
     #[cfg(any(test, feature = "demo"))]
@@ -1748,6 +1750,157 @@ fn confirm_remove_member(app: &mut App, ui: &mut egui::Ui, chat: &str, member: &
             change: crate::group_admin::MemberChange::Remove,
         },
     );
+}
+
+/// Pre-call modal for launching an ElevenLabs AI voice call, including a
+/// Cold vs Warm check against existing chat history (Gap #6).
+fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+    let palette = app.palette;
+    let chat_title = app
+        .chat(chat)
+        .map(|c| app.chat_title(c))
+        .unwrap_or_else(|| chat.to_owned());
+    let has_prior_messages = app
+        .chat(chat)
+        .is_some_and(|c| c.last.is_some() || c.last_activity > 0);
+
+    let prospect_id = egui::Id::new(("ai-call-dialog-prospect", chat));
+    let company_id = egui::Id::new(("ai-call-dialog-company", chat));
+    let note_id = egui::Id::new(("ai-call-dialog-note", chat));
+
+    let mut prospect = ui.data_mut(|d| {
+        d.get_temp::<String>(prospect_id)
+            .unwrap_or_else(|| chat_title.clone())
+    });
+    let mut company = ui.data_mut(|d| d.get_temp::<String>(company_id).unwrap_or_default());
+    let mut note = ui.data_mut(|d| {
+        d.get_temp::<String>(note_id)
+            .unwrap_or_else(|| app.settings.ai_call.default_pitch_context.clone())
+    });
+
+    title(ui, app, "Start AI Voice Call (ElevenLabs)");
+    theme::text(
+        ui,
+        format!("Contact: {chat_title}"),
+        theme::medium(13.0),
+        palette.secondary,
+    );
+
+    if !has_prior_messages {
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(palette.danger.linear_multiply(0.14))
+            .stroke(Stroke::new(1.0, palette.danger))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                theme::paragraph(
+                    ui,
+                    "Cold call warning: 0 prior messages with this contact. Sending a brief intro chat message first reduces WhatsApp spam/ban risk.",
+                    theme::medium(12.5),
+                    palette.danger,
+                );
+            });
+    }
+
+    let agent_configured = !app.settings.ai_call.agent_id.trim().is_empty();
+    let key_configured = crate::ai_call::credentials::load_api_key()
+        .ok()
+        .flatten()
+        .is_some();
+    if !agent_configured || !key_configured {
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.outline))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                theme::paragraph(
+                    ui,
+                    "ElevenLabs API key or Agent ID is missing. Configure both under Settings -> AI Voice Call (ElevenLabs).",
+                    theme::regular(12.5),
+                    palette.danger,
+                );
+            });
+    }
+
+    ui.add_space(6.0);
+    theme::text(ui, "Prospect name", theme::semibold(12.5), palette.text);
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut prospect)
+                .font(theme::regular(13.0))
+                .text_color(palette.text)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        ui.data_mut(|d| d.insert_temp(prospect_id, prospect.clone()));
+    }
+
+    ui.add_space(4.0);
+    theme::text(ui, "Company (optional)", theme::semibold(12.5), palette.text);
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut company)
+                .hint_text("e.g. PT Contoh Nusantara")
+                .font(theme::regular(13.0))
+                .text_color(palette.text)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        ui.data_mut(|d| d.insert_temp(company_id, company.clone()));
+    }
+
+    ui.add_space(4.0);
+    theme::text(ui, "Call objective / note", theme::semibold(12.5), palette.text);
+    if ui
+        .add(
+            egui::TextEdit::multiline(&mut note)
+                .desired_rows(2)
+                .hint_text("e.g. Book a 15-minute intro meeting with XTREMAX marketing team")
+                .font(theme::regular(13.0))
+                .text_color(palette.text)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        ui.data_mut(|d| d.insert_temp(note_id, note.clone()));
+    }
+
+    ui.add_space(4.0);
+    let monitor_text = if app.settings.ai_call.live_monitor_default {
+        "Live Monitor: ON (you will hear both sides; click Takeover anytime)"
+    } else {
+        "Live Monitor: OFF (can be toggled ON during the call)"
+    };
+    theme::text(ui, monitor_text, theme::regular(12.0), palette.secondary);
+
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let can_start = agent_configured && key_configured;
+            let start_clicked = ui
+                .add_enabled_ui(can_start, |ui| {
+                    theme::pill_button(ui, &palette, "Start AI Call", true)
+                })
+                .inner
+                .clicked();
+            if start_clicked {
+                app.actions.push(Action::StartAiCall {
+                    chat: chat.to_owned(),
+                    prospect_name: prospect,
+                    company,
+                    note,
+                });
+            }
+            if theme::pill_button(ui, &palette, "Cancel", false).clicked() {
+                app.actions.push(Action::CloseDialog);
+            }
+        });
+    });
 }
 
 /// A destructive button and Cancel, at the right.

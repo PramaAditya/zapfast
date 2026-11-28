@@ -856,6 +856,8 @@ pub struct App {
     /// The live call, or the outcome of the one that just ended. One call at
     /// a time across every account: there is one microphone.
     pub call: Option<crate::calls::CallUpdate>,
+    /// Live AI call state (ElevenLabs mode, Live Monitor, transcript, errors).
+    pub ai_call: Option<crate::ai_call::bridge::AiCallUpdate>,
     /// The account the call is on, which need not be the one on screen.
     pub call_account: Option<AccountId>,
     /// When a finished call's surface should disappear.
@@ -1750,6 +1752,7 @@ impl App {
             window_focused: false,
             wants_attention: false,
             call: None,
+            ai_call: None,
             call_account: None,
             call_surface_until: None,
             call_devices: crate::calls::DeviceList::default(),
@@ -3783,6 +3786,7 @@ impl App {
             }
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
             Event::Call(update) => self.handle_call_update(*update),
+            Event::AiCall(update) => self.handle_ai_call_update(update.map(|u| *u)),
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
             Event::CallDevices(devices) => self.call_devices = *devices,
             Event::CallVideo {
@@ -7491,6 +7495,9 @@ impl App {
             | Action::DeclineCall
             | Action::HangupCall
             | Action::StartVideoCall(_)
+            | Action::StartAiCall { .. }
+            | Action::SetAiMonitor(_)
+            | Action::TakeoverAiCall
             | Action::SetCallMuted(_)
             | Action::SetCallCamera(_)
             | Action::SetCallMicrophone(_)

@@ -1,8 +1,9 @@
 ---
 title: "Phase 2: ElevenLabs Conversational AI WebSocket Client"
-status: todo
+status: done
 priority: high
 created_at: 2026-11-28T18:45:02+07:00
+completed_at: 2026-11-28T20:25:00+07:00
 tags:
   - phase-2
   - elevenlabs
@@ -43,10 +44,10 @@ sequenceDiagram
 ```
 
 ## Checklist
-- [ ] **Signed URL & WS handshake (`src/ai_call/elevenlabs.rs`):** Fetch signed URL via `reqwest`, connect with `tokio-websockets`, and send `conversation_initiation_client_data` with dynamic variables.
-- [ ] **Audio codec helpers:** Convert `&[i16]` <-> little-endian bytes <-> Base64 with zero unnecessary allocations and validate odd-byte edge cases.
-- [ ] **Protocol event handling:** Parse `audio`, `interruption`, `ping` (auto-reply `pong`), `user_transcript`, `agent_response`, and `client_tool_call`; support sending `client_tool_result`.
-- [ ] **Handshake metadata & resampling:** Parse `conversation_initiation_metadata_event`, validate `user_input_audio_format` / `agent_output_audio_format`, auto-resample non-16kHz PCM via `crate::call_audio::resample`, and fail cleanly on unsupported formats.
-- [ ] **Stale audio filtering:** Track `last_interruption_event_id` and discard stale `audio` chunks with `event_id <= last_interruption_event_id`.
-- [ ] **Clean teardown:** Ensure dropping or cancelling the session handle closes the WebSocket cleanly without orphaned Tokio tasks.
-- [ ] **Unit tests:** Cover PCM <-> Base64 round-trips, JSON event deserialization, and `ping`/`pong` + `interruption` handling.
+- [x] **Signed URL & WS handshake (`src/ai_call/elevenlabs.rs`):** Fetches signed URL via `reqwest` inside `spawn_blocking`, connects via `default_tls_connector` + `tokio-websockets`, and sends `conversation_initiation_client_data` with `prospect_name`/`company`/`note`.
+- [x] **Audio codec helpers:** Implemented `pcm_to_base64`, `base64_to_pcm` (with odd-byte validation), and `resample_i16`.
+- [x] **Protocol event handling:** Parses `audio`, `interruption`, `ping` (auto-replies `pong`), `user_transcript`, `agent_response`, and `client_tool_call`; supports `client_tool_result`.
+- [x] **Handshake metadata & resampling:** Parses `conversation_initiation_metadata_event`, validates PCM formats (rejects `ulaw_8000`), and auto-resamples non-16 kHz PCM via `crate::call_audio::resample`.
+- [x] **Stale audio filtering:** Tracks `last_interruption_event_id` and discards stale `audio` chunks with `event_id <= last_interruption_event_id`.
+- [x] **Clean teardown:** `ElevenLabsSession` sends WS Close on `stop()` / `Drop` via `watch` channel.
+- [x] **Unit tests:** 5 unit tests passing in `ai_call::elevenlabs::tests`.

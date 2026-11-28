@@ -1,8 +1,9 @@
 ---
 title: "Phase 3: Call Audio Bridge, Live Monitor & Instant Takeover"
-status: todo
+status: done
 priority: high
 created_at: 2026-11-28T18:45:03+07:00
+completed_at: 2026-11-28T20:25:00+07:00
 tags:
   - phase-3
   - voip
@@ -38,10 +39,10 @@ flowchart LR
 ```
 
 ## Checklist
-- [ ] **Audio router & 60 ms pacer (`src/ai_call/bridge.rs`):** Implement `AiCallBridge` owning `mic_rx`/`output_tx`, 60 ms tick pacer (960-sample chunks), instant `Interrupt` buffer flush, and `i16` saturating mixer for Live Monitor.
-- [ ] **Zero-drop Takeover state machine:** Implement atomic transition `AiActive -> HumanTakeover` that swaps `mic_rx` to `AudioInput`, updates `FarEnd` echo cancellation, and shuts down the ElevenLabs task cleanly.
-- [ ] **Backend commands & events (`src/backend.rs`, `src/backend/worker/calls.rs`):** Add `Command::StartAiCall`, `Command::SetAiMonitor(bool)`, `Command::TakeoverAiCall`, and extend `CallUpdate` with `ai_state` (mode, monitor flag, AI speaking/listening status, latest transcript lines).
-- [ ] **Audio lifecycle parity:** Start the ElevenLabs session only when the call reaches `CallPhase::Active` (media relay ready) so the AI never talks into ringback tone; tear down immediately on `CallPhase::Ended`.
-- [ ] **Pre-warmed mic & FarEnd convergence:** Start `AudioInput` at `CallPhase::Active` (dropping frames during `AiActive` while feeding `FarEnd`) so Takeover has zero WASAPI/Bluetooth init delay and pre-converged AEC3.
-- [ ] **Non-blocking output_tx tap & VecDeque pacer:** Decouple `output_tx` from WS backpressure via `try_send` bounded queue; use `VecDeque<i16>` carry-over buffer + `tokio::time::interval(60 ms)` for click-free, drift-free 960-sample frames, flushing immediately on `Interrupt` or `Takeover`.
-- [ ] **Unit tests:** Verify 60 ms framing, interrupt flush drops queued AI frames immediately, Live Monitor mixing clamps cleanly without overflow, and Takeover switches source without closing `mic_rx`.
+- [x] **Audio router & 60 ms pacer (`src/ai_call/bridge.rs`):** Implemented `AiCallBridge` owning `voip_mic_rx`/`voip_speaker_tx`, drift-free 60 ms pacer, `Interrupt` flush, and `mix_saturating` for Live Monitor.
+- [x] **Zero-drop Takeover state machine:** Implemented atomic `AiActive -> HumanTakeover` switch that flushes `ai_queue`, stops ElevenLabs cleanly, and routes physical mic without closing `voip_mic_rx`.
+- [x] **Backend commands & events (`src/backend.rs`, `src/backend/worker/calls.rs`, `src/backend/worker.rs`):** Added `Command::StartAiCall`, `Command::SetAiMonitor`, `Command::TakeoverAiCall`, and `Event::AiCall`.
+- [x] **Audio lifecycle parity (`src/calls.rs`):** `bridge.activate()` fires inside `Call::became_active()` (`CallPhase::Active`) and `bridge.shutdown()` runs in `Call::cleanup()`.
+- [x] **Pre-warmed mic & FarEnd convergence:** Physical `AudioInput` starts with the call (frames drained/discarded during `AiActive`), while `AudioOutput` keeps `FarEnd` fed for AEC3 convergence.
+- [x] **Non-blocking output_tx tap & VecDeque pacer:** Uses non-blocking `try_send` to ElevenLabs + `VecDeque<i16>` carry-over buffer with `tokio::time::interval(60 ms)`.
+- [x] **Unit tests:** 3 unit tests passing in `ai_call::bridge::tests`.

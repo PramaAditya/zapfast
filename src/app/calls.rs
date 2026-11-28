@@ -341,6 +341,7 @@ impl App {
                 // take down or say farewell to.
                 self.call = None;
                 self.call_account = None;
+                self.ai_call = None;
                 return;
             }
             self.call_surface_until = Some(Instant::now() + CALL_FAREWELL);
@@ -396,6 +397,101 @@ impl App {
         self.call_placed = Some(Instant::now());
     }
 
+    /// Receives live ElevenLabs AI call status, transcript, and mode updates.
+    pub(super) fn handle_ai_call_update(
+        &mut self,
+        update: Option<crate::ai_call::bridge::AiCallUpdate>,
+    ) {
+        match update {
+            Some(ai) => {
+                if self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.generation != ai.generation)
+                {
+                    return;
+                }
+                self.ai_call = Some(ai);
+                self.request_call_repaint();
+            }
+            None => {
+                self.ai_call = None;
+                self.request_call_repaint();
+            }
+        }
+    }
+
+    /// Places an AI-driven 1:1 voice call bridged to ElevenLabs Agents.
+    fn place_ai_call(
+        &mut self,
+        chat: ChatId,
+        prospect_name: String,
+        company: String,
+        note: String,
+    ) {
+        if self.blocklist.contains(&chat) {
+            self.toast_error(crate::i18n::gettext(
+                self.locale,
+                "Unblock this contact to call them.",
+            ));
+            return;
+        }
+        let agent_id = self.settings.ai_call.agent_id.trim().to_owned();
+        if agent_id.is_empty() {
+            self.toast_error("Set your ElevenLabs Agent ID in Settings first.");
+            return;
+        }
+        let api_key = match crate::ai_call::credentials::load_api_key() {
+            Ok(Some((key, _))) => key,
+            Ok(None) => {
+                self.toast_error("Set your ElevenLabs API key in Settings (or ELEVENLABS_API_KEY) first.");
+                return;
+            }
+            Err(err) => {
+                self.toast_error(format!("Could not read ElevenLabs API key: {err}"));
+                return;
+            }
+        };
+
+        let generation = crate::calls::next_generation();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let live_monitor = self.settings.ai_call.live_monitor_default;
+        let config = crate::ai_call::bridge::AiCallLaunchConfig {
+            api_key,
+            prompt: crate::ai_call::elevenlabs::AiCallPromptConfig {
+                agent_id,
+                prospect_name: prospect_name.clone(),
+                company: company.clone(),
+                note,
+            },
+            live_monitor,
+            max_duration_secs: self.settings.ai_call.max_call_duration_secs,
+        };
+
+        self.dialog = None;
+        self.backend.send(Command::StartAiCall {
+            chat: chat.clone(),
+            generation,
+            cancel: Arc::clone(&cancel),
+            config,
+        });
+        self.ai_call = Some(crate::ai_call::bridge::AiCallUpdate {
+            generation,
+            mode: crate::ai_call::bridge::AiCallControlMode::AiActive,
+            live_monitor,
+            connected: false,
+            ai_speaking: false,
+            prospect_name,
+            company,
+            error: None,
+            transcript: Vec::new(),
+        });
+        let placing = CallUpdate::placing(generation, chat.to_string(), false);
+        self.handle_call_update(placing);
+        self.call_cancel = Some(cancel);
+        self.call_placed = Some(Instant::now());
+    }
+
     /// Joins a call link from a message: drawn as connecting in this same
     /// frame, as a placed call is, while the worker asks to be let in.
     pub(super) fn join_call_link(&mut self, token: String, video: bool) {
@@ -444,6 +540,7 @@ impl App {
             }
         }
         self.call_account = None;
+        self.ai_call = None;
         self.call_surface_until = None;
         self.call_placed = None;
         self.call_rings = None;
@@ -640,6 +737,7 @@ impl App {
             self.call_surface_until = None;
             self.call = None;
             self.call_account = None;
+            self.ai_call = None;
             self.drop_call_frames();
         }
         if let Some(placed) = self.call_placed
@@ -679,7 +777,11 @@ impl App {
         ctx: &egui::Context,
     ) -> Option<Action> {
         match action {
-            Action::StartCall(chat) | Action::StartVideoCall(chat) if self.call_live() => {
+            Action::StartCall(chat)
+            | Action::StartVideoCall(chat)
+            | Action::StartAiCall { chat, .. }
+                if self.call_live() =>
+            {
                 let _ = chat;
                 self.toast_error(crate::i18n::gettext(
                     self.locale,
@@ -688,6 +790,26 @@ impl App {
             }
             Action::StartCall(chat) => self.place_call(chat, false),
             Action::StartVideoCall(chat) => self.place_call(chat, true),
+            Action::StartAiCall {
+                chat,
+                prospect_name,
+                company,
+                note,
+            } => self.place_ai_call(chat, prospect_name, company, note),
+            Action::SetAiMonitor(enabled) => {
+                if let Some(ai) = self.ai_call.as_mut() {
+                    ai.live_monitor = enabled;
+                }
+                self.send_call_command(Command::SetAiMonitor(enabled));
+            }
+            Action::TakeoverAiCall => {
+                if let Some(ai) = self.ai_call.as_mut() {
+                    ai.mode = crate::ai_call::bridge::AiCallControlMode::HumanTakeover;
+                    ai.ai_speaking = false;
+                    ai.error = None;
+                }
+                self.send_call_command(Command::TakeoverAiCall);
+            }
             Action::SetCallCamera(on) => self.send_call_command(Command::SetCallCamera(on)),
             Action::SetCallCameraDevice(device) => {
                 self.send_call_command(Command::SetCallCameraDevice(device));
@@ -736,6 +858,7 @@ impl App {
         if self.call_account.as_ref() == Some(account) {
             self.call = None;
             self.call_account = None;
+            self.ai_call = None;
             self.call_surface_until = None;
             self.call_rings = None;
             self.call_cancel = None;

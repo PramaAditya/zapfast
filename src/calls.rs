@@ -1647,6 +1647,8 @@ pub struct Call {
     group: Option<GroupRoster>,
     /// The task joining a call link, until it has joined: hanging up stops it.
     join_task: Option<tokio::task::AbortHandle>,
+    /// Optional ElevenLabs AI call audio bridge (for AI-driven voice calls).
+    ai_bridge: Option<crate::ai_call::bridge::AiCallBridge>,
 }
 
 /// What a group call's own signaling says about who is on it.
@@ -1869,6 +1871,68 @@ impl Call {
         camera: Option<String>,
         cancel: &AtomicBool,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
+        let (call, frames, _) = Self::place_inner(
+            client,
+            generation,
+            chat,
+            video,
+            microphone,
+            speaker,
+            camera,
+            cancel,
+            None,
+        )
+        .await?;
+        Ok((call, frames))
+    }
+
+    /// Places an AI-driven 1:1 voice call bridged to ElevenLabs Agents with pre-warmed mic,
+    /// Live Monitor, and zero-drop Human Takeover.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_ai(
+        client: &Arc<Client>,
+        generation: u64,
+        chat: String,
+        microphone: Option<String>,
+        speaker: Option<String>,
+        cancel: &AtomicBool,
+        ai_config: crate::ai_call::bridge::AiCallLaunchConfig,
+    ) -> Result<(
+        Self,
+        async_channel::Receiver<crate::ai_call::bridge::AiCallUpdate>,
+    )> {
+        let (call, _, updates) = Self::place_inner(
+            client,
+            generation,
+            chat,
+            false,
+            microphone,
+            speaker,
+            None,
+            cancel,
+            Some(ai_config),
+        )
+        .await?;
+        let updates = updates.expect("place_inner with Some(ai_config) always returns updates");
+        Ok((call, updates))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn place_inner(
+        client: &Arc<Client>,
+        generation: u64,
+        chat: String,
+        video: bool,
+        microphone: Option<String>,
+        speaker: Option<String>,
+        camera: Option<String>,
+        cancel: &AtomicBool,
+        ai_config: Option<crate::ai_call::bridge::AiCallLaunchConfig>,
+    ) -> Result<(
+        Self,
+        Option<async_channel::Receiver<VideoTick>>,
+        Option<async_channel::Receiver<crate::ai_call::bridge::AiCallUpdate>>,
+    )> {
         let peer: Jid = chat
             .parse()
             .map_err(|error| anyhow!("not a WhatsApp JID: {error}"))?;
@@ -1895,8 +1959,17 @@ impl Call {
         let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
         let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
 
+        let (ai_bridge, voip_mic_rx, voip_speaker_tx, ai_updates) = match ai_config {
+            Some(cfg) => {
+                let (bridge, br_mic_rx, br_spk_tx, updates_rx) =
+                    crate::ai_call::bridge::AiCallBridge::spawn(generation, cfg, mic_rx, output_tx);
+                (Some(bridge), br_mic_rx, br_spk_tx, Some(updates_rx))
+            }
+            None => (None, mic_rx, output_tx, None),
+        };
+
         let voip = client.voip();
-        let builder = voip.call(&peer).audio(mic_rx, output_tx);
+        let builder = voip.call(&peer).audio(voip_mic_rx, voip_speaker_tx);
         let placed = match &pipe {
             Some((pipeline, _)) => {
                 builder
@@ -1913,9 +1986,10 @@ impl Call {
         // The destination is deliberately not logged: a call's chat id is the peer's phone
         // number, and this log ships.
         log::info!(
-            "[CALL] outgoing created call_id={} video={}",
+            "[CALL] outgoing created call_id={} video={} ai={}",
             handle.call_id(),
-            pipe.is_some()
+            pipe.is_some(),
+            ai_bridge.is_some()
         );
 
         let (video_pipe, frames) = match pipe {
@@ -1951,8 +2025,10 @@ impl Call {
                 lost_devices: Vec::new(),
                 group: None,
                 join_task: None,
+                ai_bridge,
             },
             frames,
+            ai_updates,
         ))
     }
 
@@ -1992,6 +2068,7 @@ impl Call {
             began: crate::util::now(),
             group,
             join_task: None,
+            ai_bridge: None,
         }
     }
 
@@ -2083,6 +2160,7 @@ impl Call {
                     ..GroupRoster::default()
                 }),
                 join_task: Some(task.abort_handle()),
+                ai_bridge: None,
             },
             frames,
         ))
@@ -2196,6 +2274,7 @@ impl Call {
                     ..GroupRoster::default()
                 }),
                 join_task: Some(task.abort_handle()),
+                ai_bridge: None,
             },
             frames,
         ))
@@ -2312,6 +2391,7 @@ impl Call {
             began: crate::util::now(),
             group: None,
             join_task: None,
+            ai_bridge: None,
         }
     }
 
@@ -2653,6 +2733,9 @@ impl Call {
             // A call link still being joined is let go: the library's own guard ends what it
             // had begun with the call service.
             task.abort();
+        }
+        if let Some(bridge) = self.ai_bridge.take() {
+            bridge.shutdown();
         }
         if let Some(mut pipe) = self.video_pipe.take() {
             pipe.shutdown();
@@ -3194,6 +3277,9 @@ impl Call {
         }
         // The timer starts here, when there is really a call, never at the button press.
         self.started = Some(Instant::now());
+        if let Some(bridge) = &self.ai_bridge {
+            bridge.activate();
+        }
         log::info!(
             "[CALL] active call_id={} video={}",
             self.call_id,
@@ -3427,6 +3513,20 @@ impl Call {
         }
         log::info!("[CALL] speaker device {:?}", self.speaker_device);
         self.update()
+    }
+
+    /// Toggles Live Monitor on an active AI call.
+    pub fn set_ai_monitor(&self, enabled: bool) {
+        if let Some(bridge) = &self.ai_bridge {
+            bridge.set_live_monitor(enabled);
+        }
+    }
+
+    /// Switches an active AI call cleanly to the user's physical microphone.
+    pub fn takeover_ai(&self) {
+        if let Some(bridge) = &self.ai_bridge {
+            bridge.takeover();
+        }
     }
 
     /// Switches the camera. A running camera is restarted on the new node.
@@ -4703,6 +4803,7 @@ mod tests {
             began: crate::util::now(),
             group: None,
             join_task: None,
+            ai_bridge: None,
         }
     }
 

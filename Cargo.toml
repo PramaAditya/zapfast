@@ -83,6 +83,7 @@ async-channel = "2.5"
 # Opens the WhatsApp WebSocket through a proxy. Both crates are already
 # included through the Tokio transport at these versions.
 tokio-websockets = { version = "0.13.3", default-features = false, features = ["client"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http = "1"
 # Encodes HTTP proxy credentials. Already included through several crates.
 base64 = "0.23"

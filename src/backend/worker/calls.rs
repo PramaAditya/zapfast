@@ -25,6 +25,8 @@ pub(super) struct CallRuntime {
     pub(super) events: async_channel::Receiver<CallRuntimeEvent>,
     /// Video frames for the UI.
     pub(super) frames: Option<async_channel::Receiver<VideoTick>>,
+    /// AI call state/transcript updates when this call is driven by ElevenLabs.
+    pub(super) ai_updates: Option<async_channel::Receiver<crate::ai_call::bridge::AiCallUpdate>>,
     /// Whether the media-plane watcher was started for this call's handle.
     watching: bool,
     /// The snapshot the UI was last handed, so the periodic check publishes only real changes.
@@ -53,6 +55,7 @@ impl CallRuntime {
             call,
             events,
             frames,
+            ai_updates: None,
             watching: false,
             last,
         }
@@ -69,6 +72,7 @@ impl CallRuntime {
             call,
             events,
             frames,
+            ai_updates: None,
             watching: false,
             last,
         }
@@ -295,6 +299,99 @@ impl Worker {
                 self.emit_call(placing.not_placed());
             }
         }
+    }
+
+    /// Places an AI-driven 1:1 voice call bridged to ElevenLabs Agents.
+    pub(super) async fn start_ai_call(
+        &mut self,
+        chat: ChatId,
+        generation: u64,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        config: crate::ai_call::bridge::AiCallLaunchConfig,
+    ) {
+        let placing = CallUpdate::placing(generation, chat.to_string(), false);
+        if crate::model::ChatKind::from_id(&chat) == crate::model::ChatKind::Group
+            || !callable_chat(&chat)
+        {
+            self.emit(Event::Error(
+                "AI calls are supported for one-to-one contacts only.".to_owned(),
+            ));
+            self.emit_call(placing.not_placed());
+            self.emit(Event::AiCall(None));
+            return;
+        }
+        if self.blocklist.contains(&self.canonical_str(&chat)) {
+            self.emit(Event::Error("Unblock this contact to call them.".into()));
+            self.emit_call(placing.not_placed());
+            self.emit(Event::AiCall(None));
+            return;
+        }
+        if self.call_busy() {
+            self.emit_call(placing.not_placed());
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.emit(Event::Error(
+                "ZapFast is not connected to WhatsApp".to_owned(),
+            ));
+            self.emit_call(placing.not_placed());
+            self.emit(Event::AiCall(None));
+            return;
+        };
+        self.emit_call_devices().await;
+        let placed = Call::place_ai(
+            &client,
+            generation,
+            chat.to_string(),
+            None,
+            None,
+            &cancel,
+            config,
+        )
+        .await;
+        match placed {
+            Ok((call, ai_updates)) => {
+                let mut runtime = CallRuntime::new(call, None);
+                runtime.ai_updates = Some(ai_updates);
+                runtime.watch();
+                let update = runtime.call.update();
+                self.call = Some(runtime);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    log::info!("[AI-CALL] hung up while placing");
+                    self.hangup_call().await;
+                } else {
+                    self.emit_call(update);
+                }
+            }
+            Err(error) if error.is::<calls::Cancelled>() => {
+                self.emit_call(placing.not_placed());
+                self.emit(Event::AiCall(None));
+            }
+            Err(error) => {
+                log::error!("[AI-CALL] could not start AI call: {error}");
+                self.emit(Event::Error(format!(
+                    "The AI call could not be started: {error}"
+                )));
+                self.emit_call(placing.not_placed());
+                self.emit(Event::AiCall(None));
+            }
+        }
+    }
+
+    pub(super) fn set_ai_monitor(&mut self, enabled: bool) {
+        if let Some(runtime) = self.call.as_ref() {
+            runtime.call.set_ai_monitor(enabled);
+        }
+    }
+
+    pub(super) fn takeover_ai_call(&mut self) {
+        if let Some(runtime) = self.call.as_ref() {
+            runtime.call.takeover_ai();
+        }
+    }
+
+    pub(super) fn emit_ai_call(&self, update: crate::ai_call::bridge::AiCallUpdate) {
+        self.emit(Event::AiCall(Some(Box::new(update))));
     }
 
     /// Starts a call in the group `chat`, which the window is already showing as placing under

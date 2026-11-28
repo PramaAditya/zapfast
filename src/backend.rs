@@ -511,6 +511,17 @@ pub enum Command {
         generation: u64,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+    /// Places an AI-driven 1:1 voice call bridged to ElevenLabs Agents.
+    StartAiCall {
+        chat: ChatId,
+        generation: u64,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        config: crate::ai_call::bridge::AiCallLaunchConfig,
+    },
+    /// Toggles Live Monitor (local speaker playback) on an active AI call.
+    SetAiMonitor(bool),
+    /// Switches an active AI call immediately to the user's physical microphone.
+    TakeoverAiCall,
     /// Joins a call link by its token, with video for a video call's link. `generation` and
     /// `cancel` are what [`Command::StartCall`] carries.
     JoinCallLink {
@@ -1551,6 +1562,8 @@ pub enum Event {
     },
     /// The current call changed state. The UI renders this and nothing else.
     Call(Box<crate::calls::CallUpdate>),
+    /// Live AI call state (mode, Live Monitor flag, transcript, errors).
+    AiCall(Option<Box<crate::ai_call::bridge::AiCallUpdate>>),
     /// A group call ZapFast cannot join while [`crate::calls::GROUP_CALLS_ENABLED`] is off:
     /// ringing (`phase` is `Incoming`), so the window says who is calling and to answer on the
     /// phone, or over, so that word is taken back. It never takes the call screen.
