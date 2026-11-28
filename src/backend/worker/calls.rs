@@ -168,6 +168,27 @@ impl Worker {
         {
             runtime.last = update.clone();
         }
+        if let Some(ai_snap) = self.last_ai_call.as_mut()
+            && ai_snap.generation == update.generation
+        {
+            ai_snap.active = !finished;
+            ai_snap.call_phase = match update.phase {
+                crate::calls::CallPhase::Placing => "placing",
+                crate::calls::CallPhase::Dialing => "dialing",
+                crate::calls::CallPhase::Ringing => "ringing",
+                crate::calls::CallPhase::Incoming => "incoming",
+                crate::calls::CallPhase::Connecting => "connecting",
+                crate::calls::CallPhase::Accepted => "accepted",
+                crate::calls::CallPhase::Active => "active",
+                crate::calls::CallPhase::Ended => "ended",
+                crate::calls::CallPhase::Failed => "failed",
+            }
+            .to_owned();
+            if finished {
+                ai_snap.connected = false;
+                ai_snap.ai_speaking = false;
+            }
+        }
         self.emit(Event::Call(Box::new(update.clone())));
         // Only the call this update is about: a call refused before it was placed must not end the
         // one that made it busy.
@@ -356,6 +377,23 @@ impl Worker {
                 runtime.watch();
                 let update = runtime.call.update();
                 self.call = Some(runtime);
+                self.last_ai_call = Some(mcp::AiCallSnapshot {
+                    generation,
+                    chat_jid: chat.to_string(),
+                    active: true,
+                    call_phase: "dialing".to_owned(),
+                    mode: "ai_active".to_owned(),
+                    live_monitor: self
+                        .last_ai_call
+                        .as_ref()
+                        .filter(|s| s.generation == generation)
+                        .map(|s| s.live_monitor)
+                        .unwrap_or(true),
+                    connected: false,
+                    ai_speaking: false,
+                    error: None,
+                    transcript: Vec::new(),
+                });
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     log::info!("[AI-CALL] hung up while placing");
                     self.hangup_call().await;
@@ -392,6 +430,31 @@ impl Worker {
 
     pub(super) async fn emit_ai_call(&mut self, update: crate::ai_call::bridge::AiCallUpdate) {
         let should_hangup = update.auto_hangup;
+        if let Some(snap) = self.last_ai_call.as_mut()
+            && snap.generation == update.generation
+        {
+            snap.mode = match update.mode {
+                crate::ai_call::bridge::AiCallControlMode::AiActive => "ai_active",
+                crate::ai_call::bridge::AiCallControlMode::HumanTakeover => "human_takeover",
+            }
+            .to_owned();
+            snap.live_monitor = update.live_monitor;
+            snap.connected = update.connected;
+            snap.ai_speaking = update.ai_speaking;
+            snap.error = update.error.clone();
+            snap.transcript = update
+                .transcript
+                .iter()
+                .map(|t| mcp::AiCallTranscriptItem {
+                    speaker: match t.speaker {
+                        crate::ai_call::bridge::TranscriptSpeaker::Peer => "peer",
+                        crate::ai_call::bridge::TranscriptSpeaker::Ai => "ai",
+                    }
+                    .to_owned(),
+                    text: t.text.clone(),
+                })
+                .collect();
+        }
         self.emit(Event::AiCall(Some(Box::new(update))));
         if should_hangup {
             log::info!("[AI-CALL] agent ended call cleanly; hanging up WhatsApp call");

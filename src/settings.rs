@@ -1,6 +1,6 @@
 //! User preferences stored in JSON.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -617,6 +617,43 @@ impl Default for Settings {
 /// The ElevenLabs API key is stored in the OS keyring (or loaded from the
 /// `ELEVENLABS_API_KEY` environment variable) via `crate::ai_call::credentials`
 /// and is never written to `settings.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiCallContactOverride {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prospect_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub company: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub system_prompt: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub first_message: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub voice_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_call_duration_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar_link: Option<String>,
+}
+
+impl AiCallContactOverride {
+    pub fn is_empty(&self) -> bool {
+        self.prospect_name.trim().is_empty()
+            && self.company.trim().is_empty()
+            && self.note.trim().is_empty()
+            && self.system_prompt.trim().is_empty()
+            && self.first_message.trim().is_empty()
+            && self.voice_id.trim().is_empty()
+            && self.max_call_duration_secs.is_none()
+            && self
+                .calendar_link
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiCallSettings {
@@ -630,6 +667,9 @@ pub struct AiCallSettings {
     pub default_pitch_context: String,
     /// Optional default calendar booking link for post-call follow-up drafts.
     pub default_calendar_link: String,
+    /// Per-contact overrides remembered by canonical chat JID.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub contact_overrides: HashMap<String, AiCallContactOverride>,
 }
 
 impl Default for AiCallSettings {
@@ -640,10 +680,42 @@ impl Default for AiCallSettings {
             max_call_duration_secs: 300,
             default_pitch_context: String::new(),
             default_calendar_link: String::new(),
+            contact_overrides: HashMap::new(),
         }
     }
 }
 
+impl AiCallSettings {
+    /// Returns the effective max duration for `chat` (contact override or global default).
+    pub fn effective_max_duration(&self, chat: &str) -> u32 {
+        self.contact_overrides
+            .get(chat)
+            .and_then(|ov| ov.max_call_duration_secs)
+            .unwrap_or(self.max_call_duration_secs)
+    }
+
+    /// Returns the effective calendar link for `chat` (contact override or global default).
+    pub fn effective_calendar_link(&self, chat: &str) -> &str {
+        self.contact_overrides
+            .get(chat)
+            .and_then(|ov| ov.calendar_link.as_deref())
+            .unwrap_or(self.default_calendar_link.as_str())
+    }
+
+    /// Persists a per-contact override, removing the entry when all fields are empty.
+    pub fn save_contact_override(&mut self, chat: &str, ov: AiCallContactOverride) {
+        if ov.is_empty() {
+            self.contact_overrides.remove(chat);
+        } else {
+            self.contact_overrides.insert(chat.to_owned(), ov);
+        }
+    }
+
+    /// Clears any saved override for `chat` so future calls fall back to global defaults.
+    pub fn clear_contact_override(&mut self, chat: &str) -> bool {
+        self.contact_overrides.remove(chat).is_some()
+    }
+}
 /// The settings file's format. Files without a version predate it and are
 /// migrated once by [`Settings::load`]:
 ///
@@ -1554,19 +1626,45 @@ mod giphy_tests {
         assert_eq!(legacy.ai_call.max_call_duration_secs, 300);
         assert!(legacy.ai_call.agent_id.is_empty());
 
-        let configured = Settings {
-            ai_call: AiCallSettings {
-                agent_id: "agent_123".into(),
-                live_monitor_default: false,
-                max_call_duration_secs: 180,
-                default_pitch_context: "Book a 15-minute intro call".into(),
-                default_calendar_link: "https://cal.com/example/intro".into(),
+        let mut ai_call = AiCallSettings {
+            agent_id: "agent_123".into(),
+            live_monitor_default: false,
+            max_call_duration_secs: 180,
+            default_pitch_context: "Book a 15-minute intro call".into(),
+            default_calendar_link: "https://cal.com/example/intro".into(),
+            contact_overrides: HashMap::new(),
+        };
+        assert_eq!(ai_call.effective_max_duration("62811@s.whatsapp.net"), 180);
+        assert_eq!(
+            ai_call.effective_calendar_link("62811@s.whatsapp.net"),
+            "https://cal.com/example/intro"
+        );
+        ai_call.save_contact_override(
+            "62811@s.whatsapp.net",
+            AiCallContactOverride {
+                prospect_name: "Budi".into(),
+                system_prompt: "Custom prompt".into(),
+                max_call_duration_secs: Some(90),
+                calendar_link: Some("https://cal.com/budi/vip".into()),
+                ..AiCallContactOverride::default()
             },
+        );
+        assert_eq!(ai_call.effective_max_duration("62811@s.whatsapp.net"), 90);
+        assert_eq!(
+            ai_call.effective_calendar_link("62811@s.whatsapp.net"),
+            "https://cal.com/budi/vip"
+        );
+        let configured = Settings {
+            ai_call,
             ..Settings::default()
         };
         let json = serde_json::to_string(&configured).unwrap();
         assert!(!json.contains("api_key"));
         let parsed: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.ai_call, configured.ai_call);
+        assert!(parsed
+            .ai_call
+            .contact_overrides
+            .contains_key("62811@s.whatsapp.net"));
     }
 }

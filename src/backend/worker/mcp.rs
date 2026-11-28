@@ -138,6 +138,17 @@ pub(super) enum McpCommand {
         req: DownloadMediaRequest,
         reply: oneshot::Sender<DownloadMediaResponse>,
     },
+    StartAiCall {
+        req: StartAiCallRequest,
+        reply: oneshot::Sender<AiCallStatusResponse>,
+    },
+    GetAiCallStatus {
+        reply: oneshot::Sender<AiCallStatusResponse>,
+    },
+    ControlAiCall {
+        req: ControlAiCallRequest,
+        reply: oneshot::Sender<ActionResponse>,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -355,6 +366,79 @@ pub(super) struct DownloadMediaResponse {
     pub filename: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct StartAiCallRequest {
+    pub recipient: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub first_message: Option<String>,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub prospect_name: Option<String>,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub calendar_link: Option<String>,
+    #[serde(default)]
+    pub max_duration_secs: Option<u32>,
+    #[serde(default)]
+    pub live_monitor: Option<bool>,
+    #[serde(default)]
+    pub save_contact_defaults: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ControlAiCallRequest {
+    pub action: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct AiCallTranscriptItem {
+    pub speaker: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AiCallSnapshot {
+    pub generation: u64,
+    pub chat_jid: String,
+    pub active: bool,
+    pub call_phase: String,
+    pub mode: String,
+    pub live_monitor: bool,
+    pub connected: bool,
+    pub ai_speaking: bool,
+    pub error: Option<String>,
+    pub transcript: Vec<AiCallTranscriptItem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct AiCallStatusResponse {
+    pub success: bool,
+    pub message: String,
+    pub active: bool,
+    pub generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_jid: Option<String>,
+    pub call_phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub live_monitor: bool,
+    pub connected: bool,
+    pub ai_speaking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub transcript: Vec<AiCallTranscriptItem>,
 }
 
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -1110,6 +1194,48 @@ async fn route_request(method: &str, raw_path: &str, body: &[u8]) -> (u16, Vec<u
                 Err(_) => json_error(500, "Worker dropped request"),
             }
         }
+        "/api/ai-call/start" => {
+            let Ok(req) = serde_json::from_slice::<StartAiCallRequest>(body) else {
+                return json_error(400, "Invalid request body");
+            };
+            let (reply, rx) = oneshot::channel();
+            if tx.send(McpCommand::StartAiCall { req, reply }).is_err() {
+                return json_error(500, "Worker unavailable");
+            }
+            match rx.await {
+                Ok(res) => {
+                    let status = if res.success { 200 } else { 400 };
+                    (status, serde_json::to_vec(&res).unwrap_or_default())
+                }
+                Err(_) => json_error(500, "Worker dropped request"),
+            }
+        }
+        "/api/ai-call/status" => {
+            let (reply, rx) = oneshot::channel();
+            if tx.send(McpCommand::GetAiCallStatus { reply }).is_err() {
+                return json_error(500, "Worker unavailable");
+            }
+            match rx.await {
+                Ok(res) => json_ok(&res),
+                Err(_) => json_error(500, "Worker dropped request"),
+            }
+        }
+        "/api/ai-call/control" => {
+            let Ok(req) = serde_json::from_slice::<ControlAiCallRequest>(body) else {
+                return json_error(400, "Invalid request body");
+            };
+            let (reply, rx) = oneshot::channel();
+            if tx.send(McpCommand::ControlAiCall { req, reply }).is_err() {
+                return json_error(500, "Worker unavailable");
+            }
+            match rx.await {
+                Ok(res) => {
+                    let status = if res.success { 200 } else { 400 };
+                    (status, serde_json::to_vec(&res).unwrap_or_default())
+                }
+                Err(_) => json_error(500, "Worker dropped request"),
+            }
+        }
         _ => json_error(404, "Not found"),
     }
 }
@@ -1132,7 +1258,7 @@ impl Worker {
         Self::jid_of(&jid_str).map(|_| jid_str)
     }
 
-    pub(super) fn handle_mcp(&mut self, cmd: McpCommand) {
+    pub(super) async fn handle_mcp(&mut self, cmd: McpCommand) {
         match cmd {
             McpCommand::Status { reply } => {
                 let _ = reply.send(StatusResponse {
@@ -1529,6 +1655,291 @@ impl Worker {
                     .push(reply);
                 self.download_media(chat, req.message_id, None, true);
             }
+            McpCommand::StartAiCall { req, reply } => {
+                let resp = self.mcp_start_ai_call(req).await;
+                let _ = reply.send(resp);
+            }
+            McpCommand::GetAiCallStatus { reply } => {
+                let _ = reply.send(self.mcp_ai_call_status());
+            }
+            McpCommand::ControlAiCall { req, reply } => {
+                let resp = self.mcp_control_ai_call(req).await;
+                let _ = reply.send(resp);
+            }
+        }
+    }
+
+    fn mcp_ai_call_status(&self) -> AiCallStatusResponse {
+        let Some(snap) = self.last_ai_call.as_ref() else {
+            return AiCallStatusResponse {
+                success: true,
+                message: "No AI call has been placed in this session.".to_owned(),
+                active: false,
+                generation: 0,
+                chat_jid: None,
+                call_phase: "idle".to_owned(),
+                mode: None,
+                live_monitor: false,
+                connected: false,
+                ai_speaking: false,
+                error: None,
+                transcript: Vec::new(),
+            };
+        };
+        AiCallStatusResponse {
+            success: true,
+            message: if snap.active {
+                format!("AI call active ({})", snap.call_phase)
+            } else {
+                format!("AI call finished ({})", snap.call_phase)
+            },
+            active: snap.active,
+            generation: snap.generation,
+            chat_jid: Some(snap.chat_jid.clone()),
+            call_phase: snap.call_phase.clone(),
+            mode: Some(snap.mode.clone()),
+            live_monitor: snap.live_monitor,
+            connected: snap.connected,
+            ai_speaking: snap.ai_speaking,
+            error: snap.error.clone(),
+            transcript: snap.transcript.clone(),
+        }
+    }
+
+    async fn mcp_start_ai_call(&mut self, req: StartAiCallRequest) -> AiCallStatusResponse {
+        let fail = |msg: String| AiCallStatusResponse {
+            success: false,
+            message: msg.clone(),
+            active: false,
+            generation: 0,
+            chat_jid: None,
+            call_phase: "failed".to_owned(),
+            mode: None,
+            live_monitor: false,
+            connected: false,
+            ai_speaking: false,
+            error: Some(msg),
+            transcript: Vec::new(),
+        };
+        if self.connected_client().is_none() {
+            return fail("ZapFast is not connected to WhatsApp.".to_owned());
+        }
+        if self.call_busy() {
+            return fail("Another WhatsApp call is already in progress.".to_owned());
+        }
+        let Some(chat) = self.resolve_recipient_chat(&req.recipient) else {
+            return fail(format!("Invalid recipient '{}'", req.recipient));
+        };
+        if crate::model::ChatKind::from_id(&chat) == crate::model::ChatKind::Group {
+            return fail("AI calls are supported for 1:1 contacts only.".to_owned());
+        }
+        if self.blocklist.contains(&self.canonical_str(&chat)) {
+            return fail("Contact is blocked.".to_owned());
+        }
+
+        let api_key = match crate::ai_call::credentials::load_api_key() {
+            Ok(Some((key, _))) => key,
+            Ok(None) => {
+                return fail(
+                    "ElevenLabs API key missing. Save it in ZapFast Settings or set ELEVENLABS_API_KEY."
+                        .to_owned(),
+                );
+            }
+            Err(err) => return fail(format!("Could not load ElevenLabs API key: {err}")),
+        };
+
+        let app_dirs = AppDirs::discover();
+        let mut settings = crate::settings::Settings::load(&app_dirs.settings_file());
+        let contact_ov = settings.ai_call.contact_overrides.get(&chat).cloned();
+
+        let agent_id = req
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(settings.ai_call.agent_id.trim())
+            .to_owned();
+        if agent_id.is_empty() {
+            return fail(
+                "ElevenLabs Agent ID is missing. Pass agent_id or configure it in ZapFast Settings."
+                    .to_owned(),
+            );
+        }
+
+        let pick_opt = |req_v: Option<String>, ov_v: Option<&str>| -> Option<String> {
+            req_v
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| ov_v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        };
+
+        let prospect_name = pick_opt(
+            req.prospect_name,
+            contact_ov.as_ref().map(|o| o.prospect_name.as_str()),
+        )
+        .unwrap_or_else(|| {
+            self.archive
+                .mcp_get_chat(&chat, false)
+                .ok()
+                .flatten()
+                .and_then(|c| c.name)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| chat.split('@').next().unwrap_or(&chat).to_owned())
+        });
+        let company = pick_opt(req.company, contact_ov.as_ref().map(|o| o.company.as_str()))
+            .unwrap_or_default();
+        let note = pick_opt(req.note, contact_ov.as_ref().map(|o| o.note.as_str()))
+            .unwrap_or_else(|| settings.ai_call.default_pitch_context.clone());
+        let system_prompt = pick_opt(
+            req.system_prompt,
+            contact_ov.as_ref().map(|o| o.system_prompt.as_str()),
+        );
+        let first_message = pick_opt(
+            req.first_message,
+            contact_ov.as_ref().map(|o| o.first_message.as_str()),
+        );
+        let voice_id = pick_opt(
+            req.voice_id,
+            contact_ov.as_ref().map(|o| o.voice_id.as_str()),
+        );
+        let language = req
+            .language
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let max_duration_secs = req
+            .max_duration_secs
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| settings.ai_call.effective_max_duration(&chat));
+        let calendar_link = req
+            .calendar_link
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| settings.ai_call.effective_calendar_link(&chat).to_owned());
+        let live_monitor = req
+            .live_monitor
+            .unwrap_or(settings.ai_call.live_monitor_default);
+
+        if req.save_contact_defaults {
+            let ov = crate::settings::AiCallContactOverride {
+                prospect_name: prospect_name.clone(),
+                company: company.clone(),
+                note: note.clone(),
+                system_prompt: system_prompt.clone().unwrap_or_default(),
+                first_message: first_message.clone().unwrap_or_default(),
+                voice_id: voice_id.clone().unwrap_or_default(),
+                max_call_duration_secs: (max_duration_secs
+                    != settings.ai_call.max_call_duration_secs)
+                    .then_some(max_duration_secs),
+                calendar_link: (calendar_link.trim()
+                    != settings.ai_call.default_calendar_link.trim())
+                .then_some(calendar_link.clone()),
+            };
+            settings.ai_call.save_contact_override(&chat, ov);
+            let _ = settings.save(&app_dirs.settings_file());
+        }
+
+        let generation = crate::calls::next_generation();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = crate::ai_call::bridge::AiCallLaunchConfig {
+            api_key,
+            prompt: crate::ai_call::elevenlabs::AiCallPromptConfig {
+                agent_id,
+                prospect_name: prospect_name.clone(),
+                company: company.clone(),
+                note,
+                calendar_link,
+                system_prompt,
+                first_message,
+                voice_id,
+                language,
+                max_duration_secs: (max_duration_secs > 0).then_some(max_duration_secs),
+            },
+            live_monitor,
+            max_duration_secs,
+        };
+
+        self.last_ai_call = Some(AiCallSnapshot {
+            generation,
+            chat_jid: chat.clone(),
+            active: true,
+            call_phase: "placing".to_owned(),
+            mode: "ai_active".to_owned(),
+            live_monitor,
+            connected: false,
+            ai_speaking: false,
+            error: None,
+            transcript: Vec::new(),
+        });
+        // Notify the UI immediately so the call screen + Live Monitor + Takeover button appear.
+        self.emit(Event::AiCall(Some(Box::new(
+            crate::ai_call::bridge::AiCallUpdate {
+                generation,
+                mode: crate::ai_call::bridge::AiCallControlMode::AiActive,
+                live_monitor,
+                connected: false,
+                ai_speaking: false,
+                prospect_name,
+                company,
+                error: None,
+                transcript: Vec::new(),
+                auto_hangup: false,
+            },
+        ))));
+
+        self.start_ai_call(chat, generation, cancel, config).await;
+        let mut status = self.mcp_ai_call_status();
+        if !status.active && status.call_phase == "failed" {
+            status.success = false;
+            if status.error.is_none() {
+                status.error = Some("WhatsApp call could not be placed.".to_owned());
+            }
+        }
+        status
+    }
+
+    async fn mcp_control_ai_call(&mut self, req: ControlAiCallRequest) -> ActionResponse {
+        if self.call.is_none() {
+            return ActionResponse {
+                success: false,
+                message: "No active call to control.".to_owned(),
+            };
+        }
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "takeover" => {
+                self.takeover_ai_call();
+                ActionResponse {
+                    success: true,
+                    message: "Switched active AI call to physical microphone (Human Takeover)."
+                        .to_owned(),
+                }
+            }
+            "hangup" | "end" => {
+                self.hangup_call().await;
+                ActionResponse {
+                    success: true,
+                    message: "Call hung up.".to_owned(),
+                }
+            }
+            "monitor_on" => {
+                self.set_ai_monitor(true);
+                ActionResponse {
+                    success: true,
+                    message: "Live Monitor enabled.".to_owned(),
+                }
+            }
+            "monitor_off" => {
+                self.set_ai_monitor(false);
+                ActionResponse {
+                    success: true,
+                    message: "Live Monitor disabled.".to_owned(),
+                }
+            }
+            other => ActionResponse {
+                success: false,
+                message: format!(
+                    "Unknown action '{other}'. Use: takeover, hangup, monitor_on, monitor_off."
+                ),
+            },
         }
     }
 

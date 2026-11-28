@@ -1764,27 +1764,100 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
         .chat(chat)
         .is_some_and(|c| c.last.is_some() || c.last_activity > 0);
 
+    let saved = app.settings.ai_call.contact_overrides.get(chat).cloned();
+    let has_saved = saved.is_some();
+
     let prospect_id = egui::Id::new(("ai-call-dialog-prospect", chat));
     let company_id = egui::Id::new(("ai-call-dialog-company", chat));
     let note_id = egui::Id::new(("ai-call-dialog-note", chat));
+    let prompt_id = egui::Id::new(("ai-call-dialog-prompt", chat));
+    let first_msg_id = egui::Id::new(("ai-call-dialog-first-msg", chat));
+    let max_dur_id = egui::Id::new(("ai-call-dialog-max-dur", chat));
+    let cal_link_id = egui::Id::new(("ai-call-dialog-cal-link", chat));
 
     let mut prospect = ui.data_mut(|d| {
-        d.get_temp::<String>(prospect_id)
-            .unwrap_or_else(|| chat_title.clone())
+        d.get_temp::<String>(prospect_id).unwrap_or_else(|| {
+            saved
+                .as_ref()
+                .map(|s| s.prospect_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| chat_title.clone())
+        })
     });
-    let mut company = ui.data_mut(|d| d.get_temp::<String>(company_id).unwrap_or_default());
+    let mut company = ui.data_mut(|d| {
+        d.get_temp::<String>(company_id)
+            .unwrap_or_else(|| saved.as_ref().map(|s| s.company.clone()).unwrap_or_default())
+    });
     let mut note = ui.data_mut(|d| {
-        d.get_temp::<String>(note_id)
-            .unwrap_or_else(|| app.settings.ai_call.default_pitch_context.clone())
+        d.get_temp::<String>(note_id).unwrap_or_else(|| {
+            saved
+                .as_ref()
+                .map(|s| s.note.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| app.settings.ai_call.default_pitch_context.clone())
+        })
+    });
+    let mut system_prompt = ui.data_mut(|d| {
+        d.get_temp::<String>(prompt_id).unwrap_or_else(|| {
+            saved
+                .as_ref()
+                .map(|s| s.system_prompt.clone())
+                .unwrap_or_default()
+        })
+    });
+    let mut first_message = ui.data_mut(|d| {
+        d.get_temp::<String>(first_msg_id).unwrap_or_else(|| {
+            saved
+                .as_ref()
+                .map(|s| s.first_message.clone())
+                .unwrap_or_default()
+        })
+    });
+    let mut max_duration_str = ui.data_mut(|d| {
+        d.get_temp::<String>(max_dur_id).unwrap_or_else(|| {
+            app.settings.ai_call.effective_max_duration(chat).to_string()
+        })
+    });
+    let mut calendar_link = ui.data_mut(|d| {
+        d.get_temp::<String>(cal_link_id).unwrap_or_else(|| {
+            app.settings.ai_call.effective_calendar_link(chat).to_owned()
+        })
     });
 
     title(ui, app, "Start AI Voice Call (ElevenLabs)");
-    theme::text(
-        ui,
-        format!("Contact: {chat_title}"),
-        theme::medium(13.0),
-        palette.secondary,
-    );
+    ui.horizontal(|ui| {
+        theme::text(
+            ui,
+            format!("Contact: {chat_title}"),
+            theme::medium(13.0),
+            palette.secondary,
+        );
+        if has_saved {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::soft_button(ui, &palette, None, "Reset to global", false).clicked() {
+                    ui.data_mut(|d| {
+                        d.remove_temp::<String>(prospect_id);
+                        d.remove_temp::<String>(company_id);
+                        d.remove_temp::<String>(note_id);
+                        d.remove_temp::<String>(prompt_id);
+                        d.remove_temp::<String>(first_msg_id);
+                        d.remove_temp::<String>(max_dur_id);
+                        d.remove_temp::<String>(cal_link_id);
+                    });
+                    app.actions
+                        .push(Action::ClearAiCallContactOverride(chat.to_owned()));
+                }
+            });
+        }
+    });
+    if has_saved {
+        theme::text(
+            ui,
+            "Loaded saved overrides for this contact (updates automatically when you call).",
+            theme::regular(11.5),
+            palette.accent,
+        );
+    }
 
     if !has_prior_messages {
         ui.add_space(4.0);
@@ -1826,49 +1899,141 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
     }
 
     ui.add_space(6.0);
-    theme::text(ui, "Prospect name", theme::semibold(12.5), palette.text);
-    if ui
-        .add(
-            egui::TextEdit::singleline(&mut prospect)
-                .font(theme::regular(13.0))
-                .text_color(palette.text)
-                .desired_width(f32::INFINITY),
-        )
-        .changed()
-    {
-        ui.data_mut(|d| d.insert_temp(prospect_id, prospect.clone()));
-    }
+    egui::ScrollArea::vertical()
+        .max_height(360.0)
+        .show(ui, |ui| {
+            theme::text(ui, "Contact / prospect name", theme::semibold(12.0), palette.text);
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut prospect)
+                        .font(theme::regular(13.0))
+                        .text_color(palette.text)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                ui.data_mut(|d| d.insert_temp(prospect_id, prospect.clone()));
+            }
 
-    ui.add_space(4.0);
-    theme::text(ui, "Company (optional)", theme::semibold(12.5), palette.text);
-    if ui
-        .add(
-            egui::TextEdit::singleline(&mut company)
-                .hint_text("e.g. PT Contoh Nusantara")
-                .font(theme::regular(13.0))
-                .text_color(palette.text)
-                .desired_width(f32::INFINITY),
-        )
-        .changed()
-    {
-        ui.data_mut(|d| d.insert_temp(company_id, company.clone()));
-    }
+            ui.add_space(4.0);
+            theme::text(ui, "Company / context (optional)", theme::semibold(12.0), palette.text);
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut company)
+                        .hint_text("e.g. PT Contoh Nusantara")
+                        .font(theme::regular(13.0))
+                        .text_color(palette.text)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                ui.data_mut(|d| d.insert_temp(company_id, company.clone()));
+            }
 
-    ui.add_space(4.0);
-    theme::text(ui, "Call objective / note", theme::semibold(12.5), palette.text);
-    if ui
-        .add(
-            egui::TextEdit::multiline(&mut note)
-                .desired_rows(2)
-                .hint_text("e.g. Book a 15-minute intro meeting with XTREMAX marketing team")
-                .font(theme::regular(13.0))
-                .text_color(palette.text)
-                .desired_width(f32::INFINITY),
-        )
-        .changed()
-    {
-        ui.data_mut(|d| d.insert_temp(note_id, note.clone()));
-    }
+            ui.add_space(4.0);
+            theme::text(ui, "Call objective / note", theme::semibold(12.0), palette.text);
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut note)
+                        .desired_rows(2)
+                        .hint_text("e.g. Confirm package pickup time or book a 15-min meeting")
+                        .font(theme::regular(13.0))
+                        .text_color(palette.text)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                ui.data_mut(|d| d.insert_temp(note_id, note.clone()));
+            }
+
+            ui.add_space(4.0);
+            theme::text(
+                ui,
+                "System prompt override (optional, blank = agent default)",
+                theme::semibold(12.0),
+                palette.text,
+            );
+            if ui
+                .add(
+                    egui::TextEdit::multiline(&mut system_prompt)
+                        .desired_rows(2)
+                        .hint_text("Leave blank to use ElevenLabs agent default prompt")
+                        .font(theme::regular(12.5))
+                        .text_color(palette.text)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                ui.data_mut(|d| d.insert_temp(prompt_id, system_prompt.clone()));
+            }
+
+            ui.add_space(4.0);
+            theme::text(
+                ui,
+                "First message override (optional, blank = agent default)",
+                theme::semibold(12.0),
+                palette.text,
+            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut first_message)
+                        .hint_text("e.g. Halo Pak Budi, boleh minta waktunya sebentar?")
+                        .font(theme::regular(12.5))
+                        .text_color(palette.text)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                ui.data_mut(|d| d.insert_temp(first_msg_id, first_message.clone()));
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    theme::text(
+                        ui,
+                        format!(
+                            "Max duration (secs, global: {})",
+                            app.settings.ai_call.max_call_duration_secs
+                        ),
+                        theme::semibold(12.0),
+                        palette.text,
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut max_duration_str)
+                                .font(theme::regular(12.5))
+                                .text_color(palette.text)
+                                .desired_width(120.0),
+                        )
+                        .changed()
+                    {
+                        ui.data_mut(|d| d.insert_temp(max_dur_id, max_duration_str.clone()));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    theme::text(
+                        ui,
+                        "Calendar link override",
+                        theme::semibold(12.0),
+                        palette.text,
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut calendar_link)
+                                .hint_text("https://cal.com/...")
+                                .font(theme::regular(12.5))
+                                .text_color(palette.text)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        ui.data_mut(|d| d.insert_temp(cal_link_id, calendar_link.clone()));
+                    }
+                });
+            });
+        });
 
     ui.add_space(4.0);
     let monitor_text = if app.settings.ai_call.live_monitor_default {
@@ -1889,11 +2054,21 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                 .inner
                 .clicked();
             if start_clicked {
+                let parsed_max_duration = max_duration_str
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&s| s > 0);
+                let cal_trimmed = calendar_link.trim().to_owned();
                 app.actions.push(Action::StartAiCall {
                     chat: chat.to_owned(),
                     prospect_name: prospect,
                     company,
                     note,
+                    system_prompt,
+                    first_message,
+                    max_duration_secs: parsed_max_duration,
+                    calendar_link: (!cal_trimmed.is_empty()).then_some(cal_trimmed),
                 });
             }
             if theme::pill_button(ui, &palette, "Cancel", false).clicked() {

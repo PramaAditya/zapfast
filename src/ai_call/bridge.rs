@@ -224,28 +224,45 @@ impl AiCallBridge {
         let Some(config) = self.launch.lock().ok().and_then(|mut guard| guard.take()) else {
             return;
         };
-
-        let session = ElevenLabsSession::spawn(config.api_key, config.prompt);
-        let audio_tx = session.audio_tx.clone();
-        let events_rx = session.events_rx.clone();
-        let tool_result_tx = session.tool_result_tx.clone();
-
-        if let Ok(mut slot) = self.shared.el_audio_tx.lock() {
-            *slot = Some(audio_tx);
-        }
-        if let Ok(mut slot) = self.shared.el_session.lock() {
-            *slot = Some(session);
-        }
-
         let shared = Arc::clone(&self.shared);
-        let shutdown_rx = self.shutdown_tx.subscribe();
-        tokio::spawn(elevenlabs_event_loop(
-            shared,
-            events_rx,
-            tool_result_tx,
-            config.max_duration_secs,
-            shutdown_rx,
-        ));
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            // Give WhatsApp's peer media path ~600 ms after RelayAllocated so the
+            // opening greeting is not lost before the remote phone unmutes audio.
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+            }
+            if *shutdown_rx.borrow() || shared.mode() == AiCallControlMode::HumanTakeover {
+                return;
+            }
+
+            let session = ElevenLabsSession::spawn(config.api_key, config.prompt);
+            let audio_tx = session.audio_tx.clone();
+            let events_rx = session.events_rx.clone();
+            let tool_result_tx = session.tool_result_tx.clone();
+
+            if let Ok(mut slot) = shared.el_audio_tx.lock() {
+                *slot = Some(audio_tx);
+            }
+            if let Ok(mut slot) = shared.el_session.lock() {
+                *slot = Some(session);
+            }
+
+            elevenlabs_event_loop(
+                shared,
+                events_rx,
+                tool_result_tx,
+                config.max_duration_secs,
+                shutdown_rx,
+            )
+            .await;
+        });
     }
 
     /// Toggles Live Monitor (local speaker playback of peer + AI audio) mid-call.
@@ -513,8 +530,9 @@ async fn elevenlabs_event_loop(
                     if let Ok(mut snap) = shared.snapshot.lock() {
                         snap.connected = false;
                         snap.ai_speaking = false;
+                        snap.auto_hangup = true;
                         snap.error = Some(
-                            "Max AI call duration reached. Click Takeover or Hang up.".to_owned(),
+                            "Max AI call duration reached; ending call.".to_owned(),
                         );
                     }
                     shared.publish();
@@ -688,6 +706,7 @@ mod tests {
                 prospect_name: "Budi".into(),
                 company: "Acme".into(),
                 note: String::new(),
+                ..AiCallPromptConfig::default()
             },
             live_monitor: true,
             max_duration_secs: 300,

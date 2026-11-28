@@ -2734,8 +2734,13 @@ pub enum Action {
         prospect_name: String,
         company: String,
         note: String,
+        system_prompt: String,
+        first_message: String,
+        max_duration_secs: Option<u32>,
+        calendar_link: Option<String>,
     },
-    /// Toggles Live Monitor (local speaker playback) on an active AI call.
+    /// Clears saved per-contact AI call overrides so future calls use global defaults.
+    ClearAiCallContactOverride(ChatId),
     SetAiMonitor(bool),
     /// Switches an active AI call immediately to the user's physical microphone.
     TakeoverAiCall,

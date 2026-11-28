@@ -421,13 +421,19 @@ impl App {
         }
     }
 
-    /// Places an AI-driven 1:1 voice call bridged to ElevenLabs Agents.
+    /// Places an AI-driven 1:1 voice call bridged to ElevenLabs Agents,
+    /// persisting any per-contact overrides for future calls to this contact.
+    #[allow(clippy::too_many_arguments)]
     fn place_ai_call(
         &mut self,
         chat: ChatId,
         prospect_name: String,
         company: String,
         note: String,
+        system_prompt: String,
+        first_message: String,
+        max_duration_secs: Option<u32>,
+        calendar_link: Option<String>,
     ) {
         if self.blocklist.contains(&chat) {
             self.toast_error(crate::i18n::gettext(
@@ -453,6 +459,33 @@ impl App {
             }
         };
 
+        // Persist per-contact overrides so opening the dialog for this contact
+        // next time automatically restores their tailored defaults.
+        let contact_override = crate::settings::AiCallContactOverride {
+            prospect_name: prospect_name.trim().to_owned(),
+            company: company.trim().to_owned(),
+            note: note.trim().to_owned(),
+            system_prompt: system_prompt.trim().to_owned(),
+            first_message: first_message.trim().to_owned(),
+            voice_id: String::new(),
+            max_call_duration_secs: max_duration_secs
+                .filter(|&s| s != self.settings.ai_call.max_call_duration_secs),
+            calendar_link: calendar_link
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| *s != self.settings.ai_call.default_calendar_link.trim())
+                .map(str::to_owned),
+        };
+        self.settings
+            .ai_call
+            .save_contact_override(&chat, contact_override);
+        self.mark_settings_dirty();
+
+        let effective_max_duration = max_duration_secs
+            .unwrap_or(self.settings.ai_call.max_call_duration_secs);
+        let effective_calendar = calendar_link
+            .unwrap_or_else(|| self.settings.ai_call.default_calendar_link.clone());
+
         let generation = crate::calls::next_generation();
         let cancel = Arc::new(AtomicBool::new(false));
         let live_monitor = self.settings.ai_call.live_monitor_default;
@@ -463,9 +496,20 @@ impl App {
                 prospect_name: prospect_name.clone(),
                 company: company.clone(),
                 note,
+                calendar_link: effective_calendar,
+                system_prompt: Some(system_prompt)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                first_message: Some(first_message)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                voice_id: None,
+                language: None,
+                max_duration_secs: (effective_max_duration > 0)
+                    .then_some(effective_max_duration),
             },
             live_monitor,
-            max_duration_secs: self.settings.ai_call.max_call_duration_secs,
+            max_duration_secs: effective_max_duration,
         };
 
         self.dialog = None;
@@ -492,7 +536,6 @@ impl App {
         self.call_cancel = Some(cancel);
         self.call_placed = Some(Instant::now());
     }
-
     /// Joins a call link from a message: drawn as connecting in this same
     /// frame, as a placed call is, while the worker asks to be let in.
     pub(super) fn join_call_link(&mut self, token: String, video: bool) {
@@ -796,7 +839,25 @@ impl App {
                 prospect_name,
                 company,
                 note,
-            } => self.place_ai_call(chat, prospect_name, company, note),
+                system_prompt,
+                first_message,
+                max_duration_secs,
+                calendar_link,
+            } => self.place_ai_call(
+                chat,
+                prospect_name,
+                company,
+                note,
+                system_prompt,
+                first_message,
+                max_duration_secs,
+                calendar_link,
+            ),
+            Action::ClearAiCallContactOverride(chat) => {
+                if self.settings.ai_call.clear_contact_override(&chat) {
+                    self.mark_settings_dirty();
+                }
+            }
             Action::SetAiMonitor(enabled) => {
                 if let Some(ai) = self.ai_call.as_mut() {
                     ai.live_monitor = enabled;

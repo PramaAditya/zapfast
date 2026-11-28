@@ -795,6 +795,84 @@ impl McpState {
                     ensure_bridge_and_post("/api/poll", &payload, Duration::from_secs(30))?;
                 serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
             }
+            "start_ai_call" => {
+                let recipient = arg_str(args, "recipient")
+                    .ok_or_else(|| "Missing required parameter 'recipient'".to_owned())?;
+                let wait_for_completion = arg_bool(args, "wait_for_completion", false);
+                let max_duration_secs = args
+                    .get("max_duration_secs")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.min(u32::MAX as u64) as u32);
+                let payload = json!({
+                    "recipient": recipient,
+                    "system_prompt": arg_str(args, "system_prompt"),
+                    "first_message": arg_str(args, "first_message"),
+                    "voice_id": arg_str(args, "voice_id"),
+                    "language": arg_str(args, "language"),
+                    "agent_id": arg_str(args, "agent_id"),
+                    "prospect_name": arg_str(args, "prospect_name"),
+                    "company": arg_str(args, "company"),
+                    "note": arg_str(args, "note"),
+                    "calendar_link": arg_str(args, "calendar_link"),
+                    "max_duration_secs": max_duration_secs,
+                    "live_monitor": args.get("live_monitor").and_then(Value::as_bool),
+                    "save_contact_defaults": arg_bool(args, "save_contact_defaults", false),
+                    "account": account,
+                });
+                let (_, mut resp) = ensure_bridge_and_post(
+                    "/api/ai-call/start",
+                    &payload,
+                    Duration::from_secs(60),
+                )?;
+                if wait_for_completion
+                    && resp.get("success").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    let max_wait = Duration::from_secs(
+                        u64::from(max_duration_secs.unwrap_or(300)).saturating_add(45),
+                    );
+                    let deadline = std::time::Instant::now() + max_wait;
+                    while std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let status_payload = json!({ "account": account });
+                        if let Ok((_, status)) = ensure_bridge_and_post(
+                            "/api/ai-call/status",
+                            &status_payload,
+                            Duration::from_secs(10),
+                        ) {
+                            let active =
+                                status.get("active").and_then(Value::as_bool).unwrap_or(false);
+                            resp = status;
+                            if !active {
+                                break;
+                            }
+                        }
+                    }
+                }
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            }
+            "get_ai_call_status" => {
+                let payload = json!({ "account": account });
+                let (_, resp) = ensure_bridge_and_post(
+                    "/api/ai-call/status",
+                    &payload,
+                    Duration::from_secs(15),
+                )?;
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            }
+            "control_ai_call" => {
+                let action = arg_str(args, "action")
+                    .ok_or_else(|| "Missing required parameter 'action'".to_owned())?;
+                let payload = json!({
+                    "action": action,
+                    "account": account,
+                });
+                let (_, resp) = ensure_bridge_and_post(
+                    "/api/ai-call/control",
+                    &payload,
+                    Duration::from_secs(20),
+                )?;
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            }
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -1079,6 +1157,57 @@ fn tools_schema() -> Value {
                     "required": ["chat_jid", "question", "options"]
                 }
             }
+            ,
+            {
+                "name": "start_ai_call",
+                "description": "Place a live 1:1 WhatsApp voice call driven by an ElevenLabs Conversational AI agent with optional dynamic system_prompt, first_message, voice_id, language, calendar_link, and max_duration_secs overrides. Live Monitor and Human Takeover remain available in ZapFast Desktop. Set wait_for_completion=true to wait until the call ends and return the full transcript.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "recipient": { "type": "string", "description": "Phone number (e.g. 6281234567890) or WhatsApp JID." },
+                        "system_prompt": { "type": "string", "description": "Optional custom system prompt override for this call (any scenario: reminders, deliveries, bookings, outreach, etc.)." },
+                        "first_message": { "type": "string", "description": "Optional opening sentence override spoken when the recipient picks up." },
+                        "voice_id": { "type": "string", "description": "Optional ElevenLabs voice ID override for this call." },
+                        "language": { "type": "string", "description": "Optional ISO language code override (e.g. 'id', 'en')." },
+                        "agent_id": { "type": "string", "description": "Optional ElevenLabs Agent ID override (defaults to ZapFast Settings)." },
+                        "prospect_name": { "type": "string", "description": "Optional callee display name passed as {{prospect_name}}." },
+                        "company": { "type": "string", "description": "Optional company/context passed as {{company}}." },
+                        "note": { "type": "string", "description": "Optional call objective/note passed as {{note}}." },
+                        "calendar_link": { "type": "string", "description": "Optional calendar link override passed as {{calendar_link}}." },
+                        "max_duration_secs": { "type": "integer", "description": "Optional max call duration override in seconds before auto-hangup." },
+                        "live_monitor": { "type": "boolean", "description": "Whether to play both sides on local speakers during the call." },
+                        "save_contact_defaults": { "type": "boolean", "default": false, "description": "Persist these overrides as the saved default for this contact." },
+                        "wait_for_completion": { "type": "boolean", "default": false, "description": "Wait until the call ends and return the complete transcript." },
+                        "account": { "type": "string" }
+                    },
+                    "required": ["recipient"]
+                }
+            },
+            {
+                "name": "get_ai_call_status",
+                "description": "Get live or final status and transcript of the current or most recent ElevenLabs AI WhatsApp call.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "account": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "control_ai_call",
+                "description": "Control an active AI WhatsApp call: 'takeover' (switch to physical mic), 'hangup' (end call), 'monitor_on', or 'monitor_off'.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["takeover", "hangup", "monitor_on", "monitor_off"]
+                        },
+                        "account": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }
+            }
         ]
     })
 }
@@ -1248,6 +1377,10 @@ mod tests {
         });
         let list_resp = handle_rpc_request(&mut state, &list_req).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 19);
+        assert!(tools.len() >= 22);
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"start_ai_call"));
+        assert!(names.contains(&"get_ai_call_status"));
+        assert!(names.contains(&"control_ai_call"));
     }
 }

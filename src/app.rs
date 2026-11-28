@@ -7496,6 +7496,7 @@ impl App {
             | Action::HangupCall
             | Action::StartVideoCall(_)
             | Action::StartAiCall { .. }
+            | Action::ClearAiCallContactOverride(_)
             | Action::SetAiMonitor(_)
             | Action::TakeoverAiCall
             | Action::SetCallMuted(_)

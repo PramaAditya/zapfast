@@ -1085,6 +1085,7 @@ pub async fn run(
         forward_queue: None,
         mcp_sends: HashMap::new(),
         mcp_downloads: HashMap::new(),
+        last_ai_call: None,
     };
     worker.load_state();
     worker.backfill();
@@ -1171,7 +1172,7 @@ pub async fn run(
                 }
             }
             Some(mcp_cmd) = mcp_inbox.recv() => {
-                worker.handle_mcp(mcp_cmd);
+                worker.handle_mcp(mcp_cmd).await;
             }
             Some(event) = wa_events.recv() => match event {
                 RuntimeEvent::WhatsApp { session, event } => {
@@ -1681,6 +1682,7 @@ struct Worker {
     call_devices: crate::calls::DeviceList,
     mcp_sends: HashMap<ChatId, Vec<oneshot::Sender<mcp::SendMessageResponse>>>,
     mcp_downloads: HashMap<(ChatId, String), Vec<oneshot::Sender<mcp::DownloadMediaResponse>>>,
+    last_ai_call: Option<mcp::AiCallSnapshot>,
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -20162,6 +20164,7 @@ mod receipt_tests {
             forward_queue: None,
             mcp_sends: HashMap::new(),
             mcp_downloads: HashMap::new(),
+            last_ai_call: None,
         };
         worker.archive.set_meta("me_pn", ME).unwrap();
         (worker, events_rx, inbox, wa_events)

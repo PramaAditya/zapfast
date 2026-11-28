@@ -29,13 +29,24 @@ use crate::call_audio::{RATE, resample};
 const SIGNED_URL_ENDPOINT: &str =
     "https://api.elevenlabs.io/v1/convai/conversation/get-signed-url";
 
-/// Per-call context forwarded to ElevenLabs as `dynamic_variables`.
+/// Per-call context and optional ElevenLabs `conversation_config_override` fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AiCallPromptConfig {
     pub agent_id: String,
     pub prospect_name: String,
     pub company: String,
     pub note: String,
+    pub calendar_link: String,
+    /// Optional per-call system prompt override (requires agent prompt override enabled).
+    pub system_prompt: Option<String>,
+    /// Optional per-call opening greeting override.
+    pub first_message: Option<String>,
+    /// Optional per-call ElevenLabs voice ID override.
+    pub voice_id: Option<String>,
+    /// Optional per-call ISO language code override (e.g. `"id"`, `"en"`).
+    pub language: Option<String>,
+    /// Optional per-call server-side max duration override in seconds.
+    pub max_duration_secs: Option<u32>,
 }
 
 /// Result returned to ElevenLabs for an agent `client_tool_call`.
@@ -223,7 +234,8 @@ pub fn resample_i16(samples: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
         .collect()
 }
 
-/// Builds the initial `conversation_initiation_client_data` JSON payload.
+/// Builds the initial `conversation_initiation_client_data` JSON payload,
+/// including `conversation_config_override` whenever per-call overrides are set.
 pub fn build_initiation_payload(config: &AiCallPromptConfig) -> Value {
     let mut vars = serde_json::Map::new();
     let prospect = config.prospect_name.trim();
@@ -238,10 +250,69 @@ pub fn build_initiation_payload(config: &AiCallPromptConfig) -> Value {
     if !note.is_empty() {
         vars.insert("note".into(), Value::String(note.to_owned()));
     }
-    json!({
-        "type": "conversation_initiation_client_data",
-        "dynamic_variables": vars,
-    })
+    let cal = config.calendar_link.trim();
+    if !cal.is_empty() {
+        vars.insert("calendar_link".into(), Value::String(cal.to_owned()));
+    }
+
+    let mut agent_override = serde_json::Map::new();
+    if let Some(prompt) = config
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        agent_override.insert("prompt".into(), json!({ "prompt": prompt }));
+    }
+    if let Some(first) = config
+        .first_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        agent_override.insert("first_message".into(), Value::String(first.to_owned()));
+    }
+    if let Some(lang) = config
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        agent_override.insert("language".into(), Value::String(lang.to_owned()));
+    }
+
+    let mut config_override = serde_json::Map::new();
+    if !agent_override.is_empty() {
+        config_override.insert("agent".into(), Value::Object(agent_override));
+    }
+    if let Some(voice) = config
+        .voice_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        config_override.insert("tts".into(), json!({ "voice_id": voice }));
+    }
+    if let Some(max_secs) = config.max_duration_secs.filter(|&s| s > 0) {
+        config_override.insert(
+            "conversation".into(),
+            json!({ "max_duration_seconds": max_secs }),
+        );
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "type".into(),
+        Value::String("conversation_initiation_client_data".into()),
+    );
+    payload.insert("dynamic_variables".into(), Value::Object(vars));
+    if !config_override.is_empty() {
+        payload.insert(
+            "conversation_config_override".into(),
+            Value::Object(config_override),
+        );
+    }
+    Value::Object(payload)
 }
 
 /// Parses one JSON text frame from ElevenLabs and updates `ProtocolState`.
@@ -702,6 +773,40 @@ mod tests {
                 name: "record_meeting_outcome".into(),
                 parameters: json!({"outcome": "booked"}),
             })
+        );
+    }
+
+    #[test]
+    fn initiation_payload_emits_conversation_config_override_when_present() {
+        let cfg = AiCallPromptConfig {
+            agent_id: "agent_x".into(),
+            prospect_name: "Budi".into(),
+            company: "PT Contoh".into(),
+            note: "Konfirmasi paket".into(),
+            calendar_link: "https://cal.com/test".into(),
+            system_prompt: Some("Kamu asisten ramah untuk konfirmasi paket.".into()),
+            first_message: Some("Halo Pak Budi, paketnya sudah di lobi ya.".into()),
+            voice_id: Some("RbNgJzKAV7jpYJNtCBpj".into()),
+            language: Some("id".into()),
+            max_duration_secs: Some(120),
+        };
+        let payload = build_initiation_payload(&cfg);
+        assert_eq!(payload["dynamic_variables"]["calendar_link"], "https://cal.com/test");
+        assert_eq!(
+            payload["conversation_config_override"]["agent"]["prompt"]["prompt"],
+            "Kamu asisten ramah untuk konfirmasi paket."
+        );
+        assert_eq!(
+            payload["conversation_config_override"]["agent"]["first_message"],
+            "Halo Pak Budi, paketnya sudah di lobi ya."
+        );
+        assert_eq!(
+            payload["conversation_config_override"]["tts"]["voice_id"],
+            "RbNgJzKAV7jpYJNtCBpj"
+        );
+        assert_eq!(
+            payload["conversation_config_override"]["conversation"]["max_duration_seconds"],
+            120
         );
     }
 }
