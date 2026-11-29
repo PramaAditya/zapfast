@@ -204,14 +204,28 @@ fn ensure_bridge_and_post(
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value), String> {
+    ensure_bridge_and_post_with_visibility(path, body, timeout, false)
+}
+
+fn ensure_bridge_and_post_with_visibility(
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+    show_ui: bool,
+) -> Result<(u16, Value), String> {
     if let Ok(res) = http_request("POST", path, Some(body), timeout) {
+        if show_ui {
+            let _ = crate::single_instance::send(&AppDirs::discover().runtime, "show");
+        }
         return Ok(res);
     }
 
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg("--start-hidden")
-            .stdin(std::process::Stdio::null())
+        if !show_ui {
+            cmd.arg("--start-hidden");
+        }
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         #[cfg(windows)]
@@ -799,6 +813,11 @@ impl McpState {
                 let recipient = arg_str(args, "recipient")
                     .ok_or_else(|| "Missing required parameter 'recipient'".to_owned())?;
                 let wait_for_completion = arg_bool(args, "wait_for_completion", false);
+                let live_monitor = args.get("live_monitor").and_then(Value::as_bool);
+                let show_ui = args
+                    .get("show_ui")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(live_monitor.unwrap_or(true));
                 let max_duration_secs = args
                     .get("max_duration_secs")
                     .and_then(Value::as_u64)
@@ -815,14 +834,16 @@ impl McpState {
                     "note": arg_str(args, "note"),
                     "calendar_link": arg_str(args, "calendar_link"),
                     "max_duration_secs": max_duration_secs,
-                    "live_monitor": args.get("live_monitor").and_then(Value::as_bool),
+                    "live_monitor": live_monitor,
+                    "show_ui": show_ui,
                     "save_contact_defaults": arg_bool(args, "save_contact_defaults", false),
                     "account": account,
                 });
-                let (_, mut resp) = ensure_bridge_and_post(
+                let (_, mut resp) = ensure_bridge_and_post_with_visibility(
                     "/api/ai-call/start",
                     &payload,
                     Duration::from_secs(60),
+                    show_ui,
                 )?;
                 if wait_for_completion
                     && resp.get("success").and_then(Value::as_bool).unwrap_or(false)
@@ -1176,6 +1197,7 @@ fn tools_schema() -> Value {
                         "calendar_link": { "type": "string", "description": "Optional calendar link override passed as {{calendar_link}}." },
                         "max_duration_secs": { "type": "integer", "description": "Optional max call duration override in seconds before auto-hangup." },
                         "live_monitor": { "type": "boolean", "description": "Whether to play both sides on local speakers during the call." },
+                        "show_ui": { "type": "boolean", "description": "Bring ZapFast Desktop GUI to the foreground (launching visibly if closed, or restoring from tray/minimized) so Live Transcript and the Takeover Mic cut-in button are immediately visible. Defaults to live_monitor (true)." },
                         "save_contact_defaults": { "type": "boolean", "default": false, "description": "Persist these overrides as the saved default for this contact." },
                         "wait_for_completion": { "type": "boolean", "default": false, "description": "Wait until the call ends and return the complete transcript." },
                         "account": { "type": "string" }

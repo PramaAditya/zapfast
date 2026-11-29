@@ -1564,6 +1564,8 @@ pub enum Event {
     Call(Box<crate::calls::CallUpdate>),
     /// Live AI call state (mode, Live Monitor flag, transcript, errors).
     AiCall(Option<Box<crate::ai_call::bridge::AiCallUpdate>>),
+    /// Request the desktop window to unhide, restore, and focus the live call screen.
+    ShowWindow,
     /// A group call ZapFast cannot join while [`crate::calls::GROUP_CALLS_ENABLED`] is off:
     /// ringing (`phase` is `Incoming`), so the window says who is calling and to answer on the
     /// phone, or over, so that word is taken back. It never takes the call screen.

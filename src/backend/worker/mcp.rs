@@ -394,6 +394,8 @@ pub(super) struct StartAiCallRequest {
     #[serde(default)]
     pub live_monitor: Option<bool>,
     #[serde(default)]
+    pub show_ui: Option<bool>,
+    #[serde(default)]
     pub save_contact_defaults: bool,
 }
 
@@ -1886,6 +1888,9 @@ impl Worker {
             },
         ))));
 
+        if req.show_ui.unwrap_or(live_monitor) {
+            self.emit(Event::ShowWindow);
+        }
         self.start_ai_call(chat, generation, cancel, config).await;
         let mut status = self.mcp_ai_call_status();
         if !status.active && status.call_phase == "failed" {

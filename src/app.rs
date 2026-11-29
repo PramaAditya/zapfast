@@ -3787,6 +3787,10 @@ impl App {
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
             Event::Call(update) => self.handle_call_update(*update),
             Event::AiCall(update) => self.handle_ai_call_update(update.map(|u| *u)),
+            Event::ShowWindow => {
+                self.call_surface_hidden = false;
+                self.actions.push(Action::ShowWindow);
+            }
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
             Event::CallDevices(devices) => self.call_devices = *devices,
             Event::CallVideo {
