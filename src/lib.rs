@@ -18,6 +18,7 @@ pub mod bidi;
 pub mod blocking;
 pub mod call_audio;
 pub mod call_diag;
+pub mod call_recording;
 pub mod call_tones;
 pub mod calls;
 pub mod camera;

@@ -369,6 +369,37 @@ impl AccountDirs {
         self.avatar_cache_dir()
             .join(format!("{stem}{}.jpg", if full { "-full" } else { "" }))
     }
+
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.state.join("recordings")
+    }
+
+    pub fn contact_recordings_dir(&self, chat_id: &str, display_name: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut slug = String::with_capacity(32);
+        let mut prev_underscore = false;
+        for c in display_name.chars() {
+            if c.is_ascii_alphanumeric() {
+                slug.push(c);
+                prev_underscore = false;
+            } else if !prev_underscore && !slug.is_empty() {
+                slug.push('_');
+                prev_underscore = true;
+            }
+            if slug.len() >= 32 {
+                break;
+            }
+        }
+        let slug = slug.trim_end_matches('_');
+        let hash = Sha256::digest(chat_id.as_bytes());
+        let short_hash = format!("{:02x}{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2], hash[3]);
+        let folder = if slug.is_empty() {
+            short_hash
+        } else {
+            format!("{slug}_{short_hash}")
+        };
+        self.recordings_dir().join(folder)
+    }
 }
 
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -753,5 +784,25 @@ mod tests {
         );
         assert!(!account.session_db().exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn contact_recordings_dir_sanitizes_unsafe_chars_and_stays_inside_recordings() {
+        let dirs = AppDirs::under(Path::new("test-root"));
+        let account = dirs.account(&AccountId::first());
+        let path = account.contact_recordings_dir("12345@s.whatsapp.net", "Alice: /\\?* Bob");
+        assert_eq!(path.parent(), Some(account.recordings_dir().as_path()));
+        let folder = path.file_name().unwrap().to_str().unwrap();
+        assert!(!folder.contains(':'));
+        assert!(!folder.contains('/'));
+        assert!(!folder.contains('\\'));
+        assert!(!folder.contains('?'));
+        assert!(!folder.contains('*'));
+        assert!(folder.starts_with("Alice_Bob_"));
+
+        let empty_slug = account.contact_recordings_dir("999@s.whatsapp.net", ":/\\?*");
+        assert_eq!(empty_slug.parent(), Some(account.recordings_dir().as_path()));
+        let empty_folder = empty_slug.file_name().unwrap().to_str().unwrap();
+        assert_eq!(empty_folder.len(), 8);
+        assert!(empty_folder.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

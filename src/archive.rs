@@ -33,6 +33,8 @@ pub use pins::{Pinned, Pinner};
 mod polls;
 mod receipts;
 mod reconcile;
+pub mod recordings;
+pub use recordings::{RecordedContactSummary, RecordingRow, TranscriptStatus};
 #[cfg(test)]
 mod reconcile_tests;
 mod stars;
@@ -178,6 +180,28 @@ END;
 -- One person can be both a privacy id and a phone number; merging the two
 -- looks receipts up by recipient, and the primary key cannot serve that.
 CREATE INDEX IF NOT EXISTS group_receipts_by_recipient ON group_receipts (recipient);
+CREATE TABLE IF NOT EXISTS call_recordings (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    call_message_id TEXT,
+    started_at INTEGER NOT NULL,
+    duration_secs INTEGER NOT NULL DEFAULT 0,
+    from_me INTEGER NOT NULL DEFAULT 0,
+    has_video INTEGER NOT NULL DEFAULT 0,
+    is_ai_call INTEGER NOT NULL DEFAULT 0,
+    is_group INTEGER NOT NULL DEFAULT 0,
+    audio_path TEXT NOT NULL,
+    video_path TEXT,
+    transcript_md_path TEXT,
+    transcript_json_path TEXT,
+    audio_size_bytes INTEGER NOT NULL DEFAULT 0,
+    video_size_bytes INTEGER NOT NULL DEFAULT 0,
+    transcript_status TEXT NOT NULL DEFAULT 'none',
+    transcript_text TEXT,
+    transcript_error TEXT
+);
+CREATE INDEX IF NOT EXISTS call_recordings_by_chat ON call_recordings (chat_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS call_recordings_by_call_msg ON call_recordings (call_message_id);
 ";
 
 const CHAT_COLUMNS: &str =

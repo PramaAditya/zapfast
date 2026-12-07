@@ -556,6 +556,9 @@ pub struct Settings {
     pub speaker_device: Option<String>,
     /// Configuration for built-in ElevenLabs AI voice calls.
     pub ai_call: AiCallSettings,
+    /// Configuration for call recording and ElevenLabs Scribe auto-transcription.
+    #[serde(default)]
+    pub call_recording: CallRecordingSettings,
 }
 
 impl Default for Settings {
@@ -616,6 +619,7 @@ impl Default for Settings {
             microphone_device: None,
             speaker_device: None,
             ai_call: AiCallSettings::default(),
+            call_recording: CallRecordingSettings::default(),
         }
     }
 }
@@ -660,6 +664,15 @@ impl AiCallContactOverride {
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty())
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallRecordingSettings {
+    #[serde(default)]
+    pub auto_transcribe: bool,
+    /// ISO-639-1 language code (e.g. "id", "en") or None for auto-detect.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1694,5 +1707,24 @@ mod giphy_tests {
         let parsed: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.microphone_device.as_deref(), Some("wasapi-mic-1"));
         assert_eq!(parsed.speaker_device.as_deref(), Some("wasapi-spk-2"));
+    }
+
+    #[test]
+    fn call_recording_settings_roundtrip_and_legacy_default() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.call_recording.auto_transcribe);
+        assert_eq!(legacy.call_recording.language, None);
+
+        let configured = Settings {
+            call_recording: CallRecordingSettings {
+                auto_transcribe: true,
+                language: Some("id".into()),
+            },
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&configured).unwrap();
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert!(parsed.call_recording.auto_transcribe);
+        assert_eq!(parsed.call_recording.language.as_deref(), Some("id"));
     }
 }
