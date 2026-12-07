@@ -249,13 +249,16 @@ impl Output {
     }
 }
 
-struct Request {
-    reply: mpsc::Sender<Result<(rodio::mixer::Mixer, u64), String>>,
-    wake: Option<Weak<dyn Fn() + Send + Sync>>,
+enum SharedCmd {
+    Open {
+        reply: mpsc::Sender<Result<(rodio::mixer::Mixer, u64), String>>,
+        wake: Option<Weak<dyn Fn() + Send + Sync>>,
+    },
+    SetDevice(Option<String>),
 }
 
 struct Shared {
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<SharedCmd>,
     generation: Arc<AtomicU64>,
 }
 
@@ -287,7 +290,7 @@ pub fn open_output(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Output, 
     let (reply, answer) = mpsc::channel();
     shared
         .requests
-        .send(Request {
+        .send(SharedCmd::Open {
             reply,
             wake: wake.as_ref().map(Arc::downgrade),
         })
@@ -303,10 +306,39 @@ pub fn open_output(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Output, 
     })
 }
 
+/// Sets the preferred speaker `DeviceId` for the shared sound output (`None` = system default).
+/// If the shared output is currently open on another device, it is released so subsequent and
+/// active listeners reopen on the chosen speaker.
+pub fn set_output_device(device: Option<String>) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(shared) = shared() {
+        let _ = shared.requests.send(SharedCmd::SetDevice(device));
+    }
+}
+
+/// Resolves an optional saved speaker id against currently available outputs, falling back to
+/// the system default when unset or unplugged.
+pub(crate) fn resolve_output_device(device: Option<&str>) -> Device {
+    let Some(id) = device.filter(|id| !id.is_empty()) else {
+        return Device::Default;
+    };
+    let available = fastframe_audio::output_devices()
+        .map(|list| list.iter().any(|dev| dev.id.as_str() == id))
+        .unwrap_or(false);
+    if available {
+        Device::Id(fastframe_audio::DeviceId::new(id))
+    } else {
+        Device::Default
+    }
+}
+
 /// The shared output's thread: opens the device on the first request, resumes it for each, and
 /// keeps it until the process ends. While its device is let go it waits for the next request.
-fn run_shared(requests: &mpsc::Receiver<Request>, generation: &AtomicU64) {
+fn run_shared(requests: &mpsc::Receiver<SharedCmd>, generation: &AtomicU64) {
     let mut output: Option<MixOutput> = None;
+    let mut selected: Option<String> = None;
     let mut released = false;
     let mut wakers: Vec<Weak<dyn Fn() + Send + Sync>> = Vec::new();
     loop {
@@ -316,44 +348,65 @@ fn run_shared(requests: &mpsc::Receiver<Request>, generation: &AtomicU64) {
             Some(output) if output.is_paused() => Some(PAUSED_TICK),
             Some(_) => Some(PLAYING_TICK),
         };
-        let request = match wait {
+        let cmd = match wait {
             None => match requests.recv() {
-                Ok(request) => Some(request),
+                Ok(cmd) => Some(cmd),
                 Err(_) => return,
             },
             Some(wait) => match requests.recv_timeout(wait) {
-                Ok(request) => Some(request),
+                Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             },
         };
-        if let Some(Request { reply, wake }) = request {
-            wakers.retain(|wake| wake.strong_count() > 0);
-            wakers.extend(wake);
-            if output.is_none() {
-                match MixOutput::open(Device::Default, Some(IDLE_PAUSE), false, None) {
-                    Ok(opened) => {
-                        log::info!(
-                            "sound output: playing through {} ({})",
-                            fastframe_audio::host(),
-                            opened.device_id()
-                        );
-                        output = Some(opened);
+        match cmd {
+            Some(SharedCmd::SetDevice(device)) => {
+                if selected != device {
+                    selected = device;
+                    if output.take().is_some() {
+                        released = false;
                         generation.fetch_add(1, Ordering::AcqRel);
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(format!("No sound output: {error}")));
-                        continue;
+                        wakers.retain(|wake| match wake.upgrade() {
+                            Some(wake) => {
+                                wake();
+                                true
+                            }
+                            None => false,
+                        });
                     }
                 }
+                continue;
             }
-            let opened = output.as_mut().expect("opened above");
-            opened.resume();
-            released = false;
-            let _ = reply.send(Ok((
-                opened.mixer().clone(),
-                generation.load(Ordering::Acquire),
-            )));
+            Some(SharedCmd::Open { reply, wake }) => {
+                wakers.retain(|wake| wake.strong_count() > 0);
+                wakers.extend(wake);
+                if output.is_none() {
+                    let target = resolve_output_device(selected.as_deref());
+                    match MixOutput::open(target, Some(IDLE_PAUSE), false, None) {
+                        Ok(opened) => {
+                            log::info!(
+                                "sound output: playing through {} ({})",
+                                fastframe_audio::host(),
+                                opened.device_id()
+                            );
+                            output = Some(opened);
+                            generation.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("No sound output: {error}")));
+                            continue;
+                        }
+                    }
+                }
+                let opened = output.as_mut().expect("opened above");
+                opened.resume();
+                released = false;
+                let _ = reply.send(Ok((
+                    opened.mixer().clone(),
+                    generation.load(Ordering::Acquire),
+                )));
+            }
+            None => {}
         }
         let Some(opened) = output.as_mut() else {
             continue;

@@ -2072,6 +2072,17 @@ impl Call {
         }
     }
 
+    /// Sets the initial microphone and speaker selections on a ringing call before it is answered.
+    pub fn with_audio_devices(
+        mut self,
+        microphone: Option<String>,
+        speaker: Option<String>,
+    ) -> Self {
+        self.microphone = microphone;
+        self.speaker_device = speaker;
+        self
+    }
+
     /// Joins a call link: opens the devices as placing a call does, then hands the join to a task
     /// of its own, since the call service may keep us in its waiting room for as long as it likes
     /// and the worker must not wait with it. The task's answer arrives on `done`, and
@@ -2082,11 +2093,15 @@ impl Call {
         generation: u64,
         token: String,
         video: bool,
+        microphone: Option<String>,
+        speaker: Option<String>,
         camera: Option<String>,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, String>>,
     ) -> Result<(Self, Option<async_channel::Receiver<VideoTick>>)> {
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2103,8 +2118,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2151,8 +2166,8 @@ impl Call {
                 began: crate::util::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
                 lost_devices: Vec::new(),
                 group: Some(GroupRoster {
@@ -2178,6 +2193,8 @@ impl Call {
         generation: u64,
         chat: String,
         video: bool,
+        microphone: Option<String>,
+        speaker: Option<String>,
         camera: Option<String>,
         cancel: &AtomicBool,
         done: async_channel::Sender<std::result::Result<CallHandle, GroupRefusal>>,
@@ -2185,7 +2202,9 @@ impl Call {
         let group: Jid = chat
             .parse()
             .map_err(|error| anyhow!("not a WhatsApp JID: {error}"))?;
-        if let Some(missing) = missing_audio_device_off_thread(None, None).await {
+        if let Some(missing) =
+            missing_audio_device_off_thread(microphone.clone(), speaker.clone()).await
+        {
             return Err(anyhow!("no {missing} is available; a call needs one"));
         }
         let mut pipe = None;
@@ -2200,8 +2219,8 @@ impl Call {
             return Err(Cancelled.into());
         }
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(None, &far_end);
-        let (output, output_tx) = AudioOutput::spawn(None, &far_end);
+        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
+        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2265,8 +2284,8 @@ impl Call {
                 began: crate::util::now(),
                 video_pipe,
                 remote_video: false,
-                microphone: None,
-                speaker_device: None,
+                microphone,
+                speaker_device: speaker,
                 camera,
                 lost_devices: Vec::new(),
                 group: Some(GroupRoster {

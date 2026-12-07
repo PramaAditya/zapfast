@@ -572,6 +572,21 @@ fn sections(app: &App) -> Vec<Section> {
         notifications.row(title, description, |ui, app| sound_control(ui, app, true));
     }
 
+    let mut audio = Section::new(translated(locale, "Audio"));
+    audio.block(
+        vec![
+            translated(locale, "Sound"),
+            translated(locale, "Speaker"),
+            translated(locale, "Microphone"),
+            translated(locale, "Test Speaker"),
+            translated(locale, "Test Mic"),
+            translated(locale, "Output"),
+            translated(locale, "Input"),
+            translated(locale, "Devices"),
+        ],
+        audio_devices_panel,
+    );
+
     let mut privacy = Section::new(translated(locale, "Privacy"));
     let receipts_note = if app.account_receipts_off {
         translated(locale, "Off for your account, so only groups get them.")
@@ -1094,6 +1109,7 @@ fn sections(app: &App) -> Vec<Section> {
         appearance,
         chats,
         notifications,
+        audio,
         privacy,
         system,
         ai_call,
@@ -1419,6 +1435,258 @@ fn language_picker(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     theme::reveal_focus(&response.response);
+}
+
+/// Zoom-style Audio settings panel: Speaker & Microphone pickers, live Output/Input
+/// level meters, Test Speaker / Test Mic controls, and a Refresh devices button.
+fn audio_devices_panel(ui: &mut egui::Ui, app: &mut App) {
+    use crate::audio::AudioTestPhase;
+    use crate::i18n::gettext;
+
+    let palette = app.palette;
+    let locale = app.locale;
+    let default_label = gettext(locale, "Same as System").into_owned();
+    let phase = app.audio_tester.phase();
+    let output_level = app.audio_tester.output_level();
+    let input_level = app.audio_tester.input_level();
+    let test_error = app.audio_tester.error();
+
+    let panel_top = ui.cursor().min;
+    if app.scroll_to_audio_settings {
+        app.scroll_to_audio_settings = false;
+        let target = Rect::from_min_size(panel_top, vec2(ui.available_width(), 220.0));
+        ui.scroll_to_rect(target, Some(Align::TOP));
+    }
+
+    let speakers: Vec<(String, String)> = app
+        .call_devices
+        .speakers
+        .iter()
+        .map(|d| (d.id.clone(), d.label.clone()))
+        .collect();
+    let microphones: Vec<(String, String)> = app
+        .call_devices
+        .microphones
+        .iter()
+        .map(|d| (d.id.clone(), d.label.clone()))
+        .collect();
+
+    let current_speaker = app.settings.speaker_device.clone();
+    let current_mic = app.settings.microphone_device.clone();
+
+    // --- Speaker block ---
+    ui.horizontal(|ui| {
+        theme::icon(ui, Icon::Volume2, 16.0, palette.secondary);
+        theme::text(ui, gettext(locale, "Speaker"), theme::semibold(14.0), palette.text);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::icon_button(
+                ui,
+                Icon::Refresh,
+                15.0,
+                palette.secondary,
+                palette.text,
+                &gettext(locale, "Refresh audio devices"),
+            )
+            .clicked()
+            {
+                app.actions.push(Action::RefreshAudioDevices);
+            }
+            let (btn_label, active) = if phase == AudioTestPhase::SpeakerPlaying {
+                (gettext(locale, "Stop"), true)
+            } else {
+                (gettext(locale, "Test Speaker"), false)
+            };
+            if theme::soft_button(ui, &palette, None, &btn_label, active).clicked() {
+                app.actions.push(Action::TestSpeaker);
+            }
+        });
+    });
+    ui.add_space(6.0);
+    audio_device_combo(
+        ui,
+        &palette,
+        "settings-audio-speaker",
+        &gettext(locale, "Speaker"),
+        &default_label,
+        current_speaker.as_deref(),
+        &speakers,
+        &mut app.actions,
+        Action::SetCallSpeaker,
+    );
+    ui.add_space(6.0);
+    audio_level_meter(
+        ui,
+        &palette,
+        &gettext(locale, "Output level"),
+        output_level,
+        matches!(phase, AudioTestPhase::SpeakerPlaying | AudioTestPhase::MicPlaying),
+    );
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(12.0);
+
+    // --- Microphone block ---
+    ui.horizontal(|ui| {
+        theme::icon(ui, Icon::Mic, 16.0, palette.secondary);
+        theme::text(
+            ui,
+            gettext(locale, "Microphone"),
+            theme::semibold(14.0),
+            palette.text,
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (btn_label, active) = match phase {
+                AudioTestPhase::MicRecording => (gettext(locale, "Recording… (Stop)"), true),
+                AudioTestPhase::MicPlaying => (gettext(locale, "Playing… (Stop)"), true),
+                _ => (gettext(locale, "Test Mic"), false),
+            };
+            if theme::soft_button(ui, &palette, None, &btn_label, active).clicked() {
+                app.actions.push(Action::TestMicrophone);
+            }
+        });
+    });
+    ui.add_space(6.0);
+    audio_device_combo(
+        ui,
+        &palette,
+        "settings-audio-microphone",
+        &gettext(locale, "Microphone"),
+        &default_label,
+        current_mic.as_deref(),
+        &microphones,
+        &mut app.actions,
+        Action::SetCallMicrophone,
+    );
+    ui.add_space(6.0);
+    audio_level_meter(
+        ui,
+        &palette,
+        &gettext(locale, "Input level"),
+        input_level,
+        phase == AudioTestPhase::MicRecording,
+    );
+
+    if phase == AudioTestPhase::MicRecording {
+        ui.add_space(4.0);
+        theme::text(
+            ui,
+            gettext(locale, "Speak now — click Stop (or wait 5 s) to hear playback."),
+            theme::regular(12.0),
+            palette.accent,
+        );
+    } else if phase == AudioTestPhase::MicPlaying {
+        ui.add_space(4.0);
+        theme::text(
+            ui,
+            gettext(locale, "Playing back your recording through the selected speaker…"),
+            theme::regular(12.0),
+            palette.accent,
+        );
+    } else if let Some(err) = test_error {
+        ui.add_space(4.0);
+        theme::text(ui, err, theme::regular(12.0), palette.danger);
+    }
+
+    ui.add_space(8.0);
+    theme::paragraph(
+        ui,
+        gettext(
+            locale,
+            "Applied to calls, AI calls, voice messages, and notification sounds.",
+        ),
+        theme::regular(12.0),
+        palette.secondary,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audio_device_combo(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    salt: &str,
+    accessible_label: &str,
+    default_label: &str,
+    current: Option<&str>,
+    devices: &[(String, String)],
+    actions: &mut Vec<Action>,
+    make_action: impl Fn(Option<String>) -> Action,
+) {
+    let selected_text = match current {
+        None => default_label.to_owned(),
+        Some(id) => devices
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| format!("{id} (unavailable)")),
+    };
+    let width = ui.available_width().max(200.0);
+    let response = egui::ComboBox::from_id_salt(salt)
+        .selected_text(&selected_text)
+        .width(width)
+        .truncate()
+        .show_ui(ui, |ui| {
+            if theme_option(ui, palette, default_label, current.is_none()) {
+                actions.push(make_action(None));
+            }
+            for (id, name) in devices {
+                if theme_option(ui, palette, name, current == Some(id.as_str())) {
+                    actions.push(make_action(Some(id.clone())));
+                }
+            }
+        });
+    theme::reveal_focus(&response.response);
+    response.response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(
+            egui::WidgetType::ComboBox,
+            ui.is_enabled(),
+            accessible_label,
+        );
+        info.current_text_value = Some(selected_text.clone());
+        info
+    });
+}
+
+/// Segmented live audio level meter (Output level / Input level), modelled after Zoom.
+fn audio_level_meter(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    level: f32,
+    active: bool,
+) {
+    let level = level.clamp(0.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.set_min_height(18.0);
+        ui.allocate_ui_with_layout(
+            vec2(84.0, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                theme::text(ui, label, theme::regular(12.0), palette.secondary);
+            },
+        );
+        let bar_width = (ui.available_width()).max(80.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(bar_width, 8.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            const SEGMENTS: usize = 24;
+            let gap = 3.0;
+            let seg_w = ((rect.width() - gap * (SEGMENTS as f32 - 1.0)) / SEGMENTS as f32).max(2.0);
+            let lit = (level * SEGMENTS as f32).round() as usize;
+            let idle_fill = theme::blend(palette.surface, palette.outline, 0.55);
+            for i in 0..SEGMENTS {
+                let seg = Rect::from_min_size(
+                    pos2(rect.left() + i as f32 * (seg_w + gap), rect.top()),
+                    vec2(seg_w, rect.height()),
+                );
+                let color = if active && i < lit {
+                    palette.accent
+                } else {
+                    idle_fill
+                };
+                ui.painter().rect_filled(seg, CornerRadius::same(3), color);
+            }
+        }
+    });
 }
 
 /// Wallpaper colour picker and live preview.

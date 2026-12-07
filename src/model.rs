@@ -2770,6 +2770,16 @@ pub enum Action {
     SetCallSpeaker(Option<String>),
     /// Switches the current call's camera node.
     SetCallCameraDevice(Option<String>),
+    /// Refreshes the list of microphones, speakers, and cameras off the UI thread.
+    RefreshAudioDevices,
+    /// Steps away from the live call screen (if open) and jumps to Settings -> Audio.
+    OpenAudioSettings,
+    /// Starts or stops the Settings speaker test chime on the chosen speaker.
+    TestSpeaker,
+    /// Cycles the Settings microphone test (record -> playback -> stop).
+    TestMicrophone,
+    /// Stops any active speaker or microphone test in Settings.
+    StopAudioTest,
     /// Steps away from the full call screen without ending the call.
     LeaveCallSurface,
     /// Opens the full call screen again.

@@ -889,10 +889,58 @@ impl App {
             }
             Action::SetCallMuted(muted) => self.send_call_command(Command::SetCallMuted(muted)),
             Action::SetCallMicrophone(device) => {
+                self.audio_tester.stop();
+                self.settings.microphone_device = device.clone();
+                self.mark_settings_dirty();
+                self.sync_audio_devices_to_backends();
                 self.send_call_command(Command::SetCallMicrophone(device));
             }
             Action::SetCallSpeaker(device) => {
+                self.audio_tester.stop();
+                self.settings.speaker_device = device.clone();
+                self.mark_settings_dirty();
+                crate::audio::set_output_device(device.clone());
+                self.sync_audio_devices_to_backends();
                 self.send_call_command(Command::SetCallSpeaker(device));
+            }
+            Action::RefreshAudioDevices => {
+                self.backend.send(Command::RefreshCallDevices);
+            }
+            Action::OpenAudioSettings => {
+                self.call_devices_open = false;
+                if self.call_live() {
+                    self.call_surface_hidden = true;
+                }
+                self.scroll_to_audio_settings = true;
+                self.apply(Action::Open(crate::model::Page::Settings), ctx);
+            }
+            Action::TestSpeaker => {
+                if self.audio_tester.phase() == crate::audio::AudioTestPhase::SpeakerPlaying {
+                    self.audio_tester.stop();
+                } else {
+                    self.audio_tester.start_speaker_test(
+                        self.settings.speaker_device.clone(),
+                        self.waker.clone(),
+                    );
+                }
+            }
+            Action::TestMicrophone => match self.audio_tester.phase() {
+                crate::audio::AudioTestPhase::MicRecording => {
+                    self.audio_tester.finish_mic_recording();
+                }
+                crate::audio::AudioTestPhase::MicPlaying => {
+                    self.audio_tester.stop();
+                }
+                _ => {
+                    self.audio_tester.start_mic_test(
+                        self.settings.microphone_device.clone(),
+                        self.settings.speaker_device.clone(),
+                        self.waker.clone(),
+                    );
+                }
+            },
+            Action::StopAudioTest => {
+                self.audio_tester.stop();
             }
             Action::LeaveCallSurface => self.call_surface_hidden = true,
             // Returning to a locked chat's call cannot lift the lock on its
@@ -914,6 +962,18 @@ impl App {
             other => return Some(other),
         }
         None
+    }
+
+    /// Sends the saved default microphone and speaker to every account's worker.
+    fn sync_audio_devices_to_backends(&self) {
+        let microphone = self.settings.microphone_device.clone();
+        let speaker = self.settings.speaker_device.clone();
+        for account in &self.accounts {
+            account.backend.send(Command::SetAudioDevices {
+                microphone: microphone.clone(),
+                speaker: speaker.clone(),
+            });
+        }
     }
 
     /// Whether the account being removed or unlinked has the call: its
@@ -1665,5 +1725,67 @@ mod tests {
         app.chats[0].muted_until = Some(crate::util::now() + 3600);
         app.handle_call_update(update(1, CallPhase::Incoming));
         assert_eq!(app.call_tone(), None, "a muted chat does not ring");
+    }
+
+    #[test]
+    fn setting_audio_devices_persists_syncs_all_accounts_and_rebinds_live_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut first) = app(directory.path());
+        let mut second = second_account(&mut app);
+        let ctx = egui::Context::default();
+        app.handle_call_update(update(1, CallPhase::Active));
+
+        app.apply(Action::SetCallMicrophone(Some("mic-usb".into())), &ctx);
+        app.apply(Action::SetCallSpeaker(Some("spk-headset".into())), &ctx);
+
+        assert_eq!(app.settings.microphone_device.as_deref(), Some("mic-usb"));
+        assert_eq!(app.settings.speaker_device.as_deref(), Some("spk-headset"));
+
+        let first_cmds = sent(&mut first);
+        let second_cmds = sent(&mut second);
+        assert!(
+            first_cmds
+                .iter()
+                .any(|c| matches!(c, Command::SetCallMicrophone(Some(id)) if id == "mic-usb")),
+            "active call receives live mic rebind: {first_cmds:?}"
+        );
+        assert!(
+            first_cmds
+                .iter()
+                .any(|c| matches!(c, Command::SetCallSpeaker(Some(id)) if id == "spk-headset")),
+            "active call receives live speaker rebind: {first_cmds:?}"
+        );
+        assert!(
+            second_cmds.iter().any(|c| matches!(
+                c,
+                Command::SetAudioDevices {
+                    microphone: Some(m),
+                    speaker: Some(s)
+                } if m == "mic-usb" && s == "spk-headset"
+            )),
+            "all accounts receive saved defaults: {second_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn open_audio_settings_steps_away_from_call_and_refreshes_devices() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        app.handle_call_update(update(1, CallPhase::Active));
+        app.call_devices_open = true;
+
+        app.apply(Action::OpenAudioSettings, &ctx);
+
+        assert!(!app.call_devices_open);
+        assert!(app.call_surface_hidden);
+        assert!(app.scroll_to_audio_settings);
+        assert_eq!(app.page, crate::model::Page::Settings);
+        assert!(
+            sent(&mut commands)
+                .iter()
+                .any(|c| matches!(c, Command::RefreshCallDevices)),
+            "opening Settings refreshes audio device list"
+        );
     }
 }

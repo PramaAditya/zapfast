@@ -283,12 +283,12 @@ fn live(
 
     corner_buttons(ui, app, call, area, remote.is_some());
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
+    let mut audio_anchor = None;
+    let controls_row = bottom_row(ui, area, CONTROL, |ui| {
+        audio_anchor = controls(ui, app, call, palette);
+    });
     if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(controls_row.top() - 20.0);
-        bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
+        audio_popover(ui, app, call, palette, area, controls_row, audio_anchor);
     }
 }
 
@@ -511,109 +511,209 @@ fn control(
     .inner
 }
 
-/// Mute, the device pickers, and hang up.
-fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
+/// Mute (with Zoom-style attached audio picker caret), camera, and hang up.
+/// Returns the rect of the audio caret button so the floating audio menu anchors above it.
+fn controls(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+) -> Option<Rect> {
     let locale = app.locale;
     let live = call.phase.is_live();
     // A group call takes video only when it began as a video call: the
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
-    {
-        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
-        let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+    let split_width = CONTROL + 2.0 + AUDIO_CARET_WIDTH;
+    let other_buttons = if camera { 2.0 } else { 1.0 };
+    let width = split_width + other_buttons * CONTROL + other_buttons * CONTROL_GAP;
 
-        // The engine's own mute, which also tells the peer.
-        let (icon, tip, fill, tint) = if call.muted {
-            (
-                Icon::MicOff,
-                gettext(locale, "Unmute"),
-                palette.text,
-                palette.window,
-            )
-        } else {
-            (
-                Icon::Mic,
-                gettext(locale, "Mute"),
-                palette.surface_active,
-                palette.text,
-            )
-        };
-        let ai_driving = app.ai_call.as_ref().is_some_and(|ai| {
-            ai.mode == crate::ai_call::bridge::AiCallControlMode::AiActive
-        });
-        if control(
+    ui.spacing_mut().item_spacing.x = CONTROL_GAP;
+    ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+
+    // Zoom-style split Mute + Audio Settings caret (`^`) control.
+    let (mic_icon, mic_tip, mic_fill, mic_tint) = if call.muted {
+        (
+            Icon::MicOff,
+            gettext(locale, "Unmute"),
+            palette.text,
+            palette.window,
+        )
+    } else {
+        (
+            Icon::Mic,
+            gettext(locale, "Mute"),
+            palette.surface_active,
+            palette.text,
+        )
+    };
+    let ai_driving = app.ai_call.as_ref().is_some_and(|ai| {
+        ai.mode == crate::ai_call::bridge::AiCallControlMode::AiActive
+    });
+    let mic_enabled = call.phase.is_connected() && !ai_driving;
+    let mic_tooltip = if ai_driving {
+        "Mic managed by AI (click Takeover to speak)"
+    } else {
+        &mic_tip
+    };
+
+    let open = app.call_devices_open;
+    let devices_tip = gettext(locale, "Devices");
+    let (caret_fill, caret_tint) = if open {
+        (palette.text, palette.window)
+    } else {
+        (palette.surface_active, palette.text)
+    };
+    let caret_icon = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronUp
+    };
+
+    let mut caret_rect = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if split_control_button(
             ui,
-            icon,
-            fill,
-            tint,
-            if ai_driving {
-                "Mic managed by AI (click Takeover to speak)"
-            } else {
-                &tip
+            mic_icon,
+            vec2(CONTROL, CONTROL),
+            CornerRadius {
+                nw: 28,
+                sw: 28,
+                ne: 6,
+                se: 6,
             },
-            call.phase.is_connected() && !ai_driving,
+            24.0,
+            mic_fill,
+            mic_tint,
+            mic_tooltip,
+            mic_enabled,
         )
         .clicked()
         {
             app.actions.push(Action::SetCallMuted(!call.muted));
         }
-
-        // The camera: starts video on a voice call, and stops or starts
-        // sending our picture on a video call.
-        let (icon, tip, fill, tint) = if !call.video {
-            (
-                Icon::Video,
-                gettext(locale, "Start video"),
-                palette.surface_active,
-                palette.text,
-            )
-        } else if call.camera_on {
-            (
-                Icon::Video,
-                gettext(locale, "Turn the camera off"),
-                palette.surface_active,
-                palette.text,
-            )
-        } else {
-            (
-                Icon::VideoOff,
-                gettext(locale, "Turn the camera on"),
-                palette.text,
-                palette.window,
-            )
-        };
-        if camera && control(ui, icon, fill, tint, &tip, call.phase.is_connected()).clicked() {
-            app.actions.push(Action::SetCallCamera(!call.camera_on));
-        }
-
-        let open = app.call_devices_open;
-        let tip = gettext(locale, "Devices");
-        let (fill, tint) = if open {
-            (palette.text, palette.window)
-        } else {
-            (palette.surface_active, palette.text)
-        };
-        if control(ui, Icon::Volume2, fill, tint, &tip, live).clicked() {
-            app.call_devices_open = !open;
-        }
-
-        let tip = gettext(locale, "Hang up");
-        if control(
+        let caret_resp = split_control_button(
             ui,
-            Icon::PhoneOff,
-            palette.danger,
-            Color32::WHITE,
-            &tip,
+            caret_icon,
+            vec2(AUDIO_CARET_WIDTH, CONTROL),
+            CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 28,
+                se: 28,
+            },
+            15.0,
+            caret_fill,
+            caret_tint,
+            &devices_tip,
             live,
-        )
-        .clicked()
-        {
-            app.actions.push(Action::HangupCall);
+        );
+        caret_rect = Some(caret_resp.rect);
+        if caret_resp.clicked() {
+            app.call_devices_open = !open;
+            if !open {
+                app.actions.push(Action::RefreshAudioDevices);
+            }
         }
+    });
+
+    // The camera: starts video on a voice call, and stops or starts
+    // sending our picture on a video call.
+    let (icon, tip, fill, tint) = if !call.video {
+        (
+            Icon::Video,
+            gettext(locale, "Start video"),
+            palette.surface_active,
+            palette.text,
+        )
+    } else if call.camera_on {
+        (
+            Icon::Video,
+            gettext(locale, "Turn the camera off"),
+            palette.surface_active,
+            palette.text,
+        )
+    } else {
+        (
+            Icon::VideoOff,
+            gettext(locale, "Turn the camera on"),
+            palette.text,
+            palette.window,
+        )
+    };
+    if camera && control(ui, icon, fill, tint, &tip, call.phase.is_connected()).clicked() {
+        app.actions.push(Action::SetCallCamera(!call.camera_on));
     }
+
+    let tip = gettext(locale, "Hang up");
+    if control(
+        ui,
+        Icon::PhoneOff,
+        palette.danger,
+        Color32::WHITE,
+        &tip,
+        live,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::HangupCall);
+    }
+    caret_rect
+}
+
+/// Width of the Zoom-style audio caret button attached beside Mute.
+const AUDIO_CARET_WIDTH: f32 = 28.0;
+
+/// One half of the Zoom-style split audio control pill.
+#[allow(clippy::too_many_arguments)]
+fn split_control_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: Vec2,
+    rounding: CornerRadius,
+    icon_size: f32,
+    fill: Color32,
+    tint: Color32,
+    tooltip: &str,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        theme::reveal_focus(&response);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+        });
+        if ui.is_rect_visible(rect) {
+            let base = if enabled {
+                fill
+            } else {
+                fill.gamma_multiply(0.6)
+            };
+            let bg = if enabled && response.hovered() {
+                theme::blend(base, tint, 0.12)
+            } else {
+                base
+            };
+            ui.painter().rect_filled(rect, rounding, bg);
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+            icon.image(tint, icon_size).paint_at(ui, icon_rect);
+        }
+        #[cfg(any(test, feature = "demo"))]
+        crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
+        let response = if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        if tooltip.is_empty() {
+            response
+        } else {
+            response.on_hover_text(tooltip)
+        }
+    })
+    .inner
 }
 
 /// Draws AI status pill, Live Monitor toggle, Takeover button, error recovery
@@ -759,11 +859,20 @@ fn ai_call_panel(
     }
 }
 
-/// The microphone and speaker pickers. Each one rebinds a live stream, so
-/// what it shows is what is in use; nothing about the system changes.
-fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
+/// Zoom-style floating audio device popover anchored above the split Mute/`^` control.
+/// Offers 1-click Microphone, Speaker, and (on video calls) Camera selection with checkmarks,
+/// device refresh, and a direct link to Settings -> Audio.
+fn audio_popover(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+    area: Rect,
+    controls_row: Rect,
+    anchor: Option<Rect>,
+) {
     let locale = app.locale;
-    let default_label = gettext(locale, "System default").into_owned();
+    let default_label = gettext(locale, "Same as System").into_owned();
     let microphones: Vec<(String, String)> = app
         .call_devices
         .microphones
@@ -782,109 +891,278 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
         .iter()
         .map(|device| (device.id.clone(), device.label.clone()))
         .collect();
+
+    let width = 310.0_f32.min((area.width() - 16.0).max(200.0));
+    let max_height = (controls_row.top() - area.top() - 48.0).clamp(160.0, 420.0);
+    let anchor_x = anchor
+        .map(|r| r.center().x)
+        .unwrap_or_else(|| area.center().x);
+    let left = (anchor_x - width * 0.35).clamp(area.left() + 8.0, (area.right() - width - 8.0).max(area.left() + 8.0));
+    let bottom = controls_row.top() - 12.0;
+
     let mut actions = Vec::new();
-    {
-        let pickers = if call.video { 3.0 } else { 2.0 };
-        let width = pickers * PICKER + (pickers - 1.0) * 16.0;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-        Picker {
-            salt: "call-microphone",
-            icon: Icon::Mic,
-            title: &gettext(locale, "Microphone"),
-            default_label: &default_label,
-            current: call.microphone.as_deref(),
-            devices: &microphones,
-            palette,
-        }
-        .show(ui, &mut actions, Action::SetCallMicrophone);
-        ui.add_space(16.0);
-        Picker {
-            salt: "call-speaker",
-            icon: Icon::Volume2,
-            title: &gettext(locale, "Speaker"),
-            default_label: &default_label,
-            current: call.speaker.as_deref(),
-            devices: &speakers,
-            palette,
-        }
-        .show(ui, &mut actions, Action::SetCallSpeaker);
-        if call.video {
-            ui.add_space(16.0);
-            Picker {
-                salt: "call-camera",
-                icon: Icon::Video,
-                title: &gettext(locale, "Camera"),
-                default_label: &gettext(locale, "First camera"),
-                current: call.camera.as_deref(),
-                devices: &cameras,
-                palette,
-            }
-            .show(ui, &mut actions, Action::SetCallCameraDevice);
-        }
-    }
-    app.actions.extend(actions);
-}
+    let mut close_menu = false;
+    let area_resp = egui::Area::new(egui::Id::new("zapfast-call-audio-popover"))
+        .order(egui::Order::Tooltip)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(egui::pos2(left, bottom))
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.outline))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(palette.bubble_shadow())
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(width - 16.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("call-audio-popover-scroll")
+                        .max_height(max_height)
+                        .show(ui, |ui| {
+                            // --- Microphone section ---
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                theme::icon(ui, Icon::Mic, 13.5, palette.secondary);
+                                theme::text(
+                                    ui,
+                                    gettext(locale, "Select a Microphone"),
+                                    theme::semibold(12.0),
+                                    palette.secondary,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::icon_button(
+                                        ui,
+                                        Icon::Refresh,
+                                        13.0,
+                                        palette.secondary,
+                                        palette.text,
+                                        &gettext(locale, "Refresh audio devices"),
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(Action::RefreshAudioDevices);
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            popover_device_list(
+                                ui,
+                                palette,
+                                &default_label,
+                                call.microphone.as_deref(),
+                                &microphones,
+                                &mut actions,
+                                Action::SetCallMicrophone,
+                            );
 
-/// The width of one device picker, and the height of the row they make.
-const PICKER: f32 = 200.0;
-const PICKER_HEIGHT: f32 = 60.0;
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
 
-/// One device picker: its title with an icon, and what the machine has.
-struct Picker<'a> {
-    salt: &'a str,
-    icon: Icon,
-    title: &'a str,
-    default_label: &'a str,
-    current: Option<&'a str>,
-    devices: &'a [(String, String)],
-    palette: &'a Palette,
-}
+                            // --- Speaker section ---
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                theme::icon(ui, Icon::Volume2, 13.5, palette.secondary);
+                                theme::text(
+                                    ui,
+                                    gettext(locale, "Select a Speaker"),
+                                    theme::semibold(12.0),
+                                    palette.secondary,
+                                );
+                            });
+                            ui.add_space(4.0);
+                            popover_device_list(
+                                ui,
+                                palette,
+                                &default_label,
+                                call.speaker.as_deref(),
+                                &speakers,
+                                &mut actions,
+                                Action::SetCallSpeaker,
+                            );
 
-impl Picker<'_> {
-    fn show(
-        &self,
-        ui: &mut egui::Ui,
-        actions: &mut Vec<Action>,
-        action: impl Fn(Option<String>) -> Action,
-    ) {
-        let label = self
-            .current
-            .and_then(|id| {
-                self.devices
-                    .iter()
-                    .find(|(known, _)| known == id)
-                    .map(|(_, label)| label.clone())
-            })
-            .or_else(|| self.current.map(str::to_owned))
-            .unwrap_or_else(|| self.default_label.to_owned());
-        ui.vertical(|ui| {
-            ui.set_width(PICKER);
-            ui.horizontal(|ui| {
-                theme::icon(ui, self.icon, 13.0, self.palette.secondary);
-                theme::text(ui, self.title, theme::medium(12.0), self.palette.secondary);
-            });
-            egui::ComboBox::from_id_salt(self.salt)
-                .selected_text(label)
-                .width(PICKER)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.current.is_none(), self.default_label)
-                        .clicked()
-                    {
-                        actions.push(action(None));
-                    }
-                    for (id, name) in self.devices {
-                        if ui
-                            .selectable_label(self.current == Some(id.as_str()), name)
+                            // --- Camera section (video calls) ---
+                            if call.video {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(4.0);
+                                    theme::icon(ui, Icon::Video, 13.5, palette.secondary);
+                                    theme::text(
+                                        ui,
+                                        gettext(locale, "Select a Camera"),
+                                        theme::semibold(12.0),
+                                        palette.secondary,
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                let first_camera = gettext(locale, "First camera");
+                                popover_device_list(
+                                    ui,
+                                    palette,
+                                    &first_camera,
+                                    call.camera.as_deref(),
+                                    &cameras,
+                                    &mut actions,
+                                    Action::SetCallCameraDevice,
+                                );
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // --- Audio Settings shortcut ---
+                            if popover_action_row(
+                                ui,
+                                palette,
+                                Icon::Settings,
+                                &gettext(locale, "Audio Settings…"),
+                            )
                             .clicked()
-                        {
-                            actions.push(action(Some(id.clone())));
-                        }
-                    }
+                            {
+                                actions.push(Action::OpenAudioSettings);
+                                close_menu = true;
+                            }
+                        });
                 });
         });
+
+    app.actions.extend(actions);
+
+    if close_menu || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        app.call_devices_open = false;
+        return;
     }
+    if ui.input(|input| input.pointer.any_pressed()) {
+        let pos = ui.input(|input| input.pointer.interact_pos());
+        let in_popover = pos.is_some_and(|p| area_resp.response.rect.contains(p));
+        let in_anchor = pos.is_some_and(|p| anchor.is_some_and(|r| r.contains(p)));
+        if !in_popover && !in_anchor {
+            app.call_devices_open = false;
+        }
+    }
+}
+
+/// Draws selectable device rows with an accent checkmark on the active item.
+fn popover_device_list(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    default_label: &str,
+    current: Option<&str>,
+    devices: &[(String, String)],
+    actions: &mut Vec<Action>,
+    make_action: impl Fn(Option<String>) -> Action,
+) {
+    if popover_check_row(ui, palette, default_label, current.is_none()).clicked() {
+        actions.push(make_action(None));
+    }
+    let mut matched_current = current.is_none();
+    for (id, name) in devices {
+        let selected = current == Some(id.as_str());
+        matched_current |= selected;
+        if popover_check_row(ui, palette, name, selected).clicked() {
+            actions.push(make_action(Some(id.clone())));
+        }
+    }
+    if !matched_current
+        && let Some(id) = current
+    {
+        let fallback = format!("{id} (unavailable)");
+        let _ = popover_check_row(ui, palette, &fallback, true);
+    }
+}
+
+/// One full-width menu item with a leading checkmark when selected.
+fn popover_check_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let height = 30.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            palette.surface_hover
+        } else if selected {
+            palette.accent.gamma_multiply(0.12)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        }
+        if selected {
+            let check_rect = Rect::from_center_size(
+                egui::pos2(rect.left() + 14.0, rect.center().y),
+                Vec2::splat(14.0),
+            );
+            Icon::Check
+                .image(palette.accent, 14.0)
+                .paint_at(ui, check_rect);
+        }
+        let text_left = rect.left() + 28.0;
+        let text_color = if selected { palette.accent } else { palette.text };
+        let text = widgets::line(
+            ui,
+            label,
+            if selected {
+                theme::semibold(13.0)
+            } else {
+                theme::regular(13.0)
+            },
+            text_color,
+            (rect.right() - text_left - 8.0).max(40.0),
+            1,
+        );
+        text.paint(
+            ui,
+            egui::pos2(text_left, rect.center().y - text.size().y / 2.0),
+            text_color,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One full-width footer action row (e.g. "Audio Settings…") with a leading icon.
+fn popover_action_row(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    icon: Icon,
+    label: &str,
+) -> egui::Response {
+    let width = ui.available_width();
+    let height = 30.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(7), palette.surface_hover);
+        }
+        let icon_rect = Rect::from_center_size(
+            egui::pos2(rect.left() + 14.0, rect.center().y),
+            Vec2::splat(14.0),
+        );
+        icon.image(palette.secondary, 14.0).paint_at(ui, icon_rect);
+        let text_left = rect.left() + 28.0;
+        let text = widgets::line(
+            ui,
+            label,
+            theme::medium(13.0),
+            palette.text,
+            (rect.right() - text_left - 8.0).max(40.0),
+            1,
+        );
+        text.paint(
+            ui,
+            egui::pos2(text_left, rect.center().y - text.size().y / 2.0),
+            palette.text,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Who a call is with, as the surface names them: the chat (a group's own
@@ -946,7 +1224,7 @@ fn ringing(
             faces(ui, palette, &joined);
         }
     });
-    bottom_row(ui, area, CONTROL + 26.0, |ui| {
+    let answers_row = bottom_row(ui, area, CONTROL + 26.0, |ui| {
         let gap = 72.0;
         ui.spacing_mut().item_spacing.x = gap;
         let width = 2.0 * CONTROL + gap;
@@ -978,6 +1256,25 @@ fn ringing(
             app.actions.push(Action::AnswerCall);
         }
     });
+    let above = area.with_max_y(answers_row.top() - 16.0);
+    let mut audio_anchor = None;
+    let trigger_row = bottom_row(ui, above, 32.0, |ui| {
+        let label = gettext(locale, "Audio devices");
+        let btn_w = theme::soft_button_width(ui, &label, true);
+        ui.add_space(((ui.available_width() - btn_w) / 2.0).max(0.0));
+        let open = app.call_devices_open;
+        let resp = theme::soft_button(ui, palette, Some(Icon::Volume2), &label, open);
+        audio_anchor = Some(resp.rect);
+        if resp.clicked() {
+            app.call_devices_open = !open;
+            if !open {
+                app.actions.push(Action::RefreshAudioDevices);
+            }
+        }
+    });
+    if app.call_devices_open {
+        audio_popover(ui, app, call, palette, area, trigger_row, audio_anchor);
+    }
 }
 
 /// How many faces the ringing prompt shows before it counts the rest.
@@ -1126,14 +1423,13 @@ fn group_live(
     });
     corner_buttons(ui, app, call, area, false);
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
+    let mut audio_anchor = None;
+    let controls_row = bottom_row(ui, area, CONTROL, |ui| {
+        audio_anchor = controls(ui, app, call, palette);
+    });
     let mut bottom = controls_row.top() - 20.0;
     if app.call_devices_open && call.phase.is_live() {
-        let above = area.with_max_y(controls_row.top() - 20.0);
-        let pickers = bottom_row(ui, above, PICKER_HEIGHT, |ui| {
-            devices(ui, app, call, palette)
-        });
-        bottom = pickers.top() - 16.0;
+        audio_popover(ui, app, call, palette, area, controls_row, audio_anchor);
     }
     // What moved under the call, between the tiles and the controls.
     let notes_height = notes_height(call);

@@ -548,6 +548,12 @@ pub struct Settings {
     pub window_y: Option<f32>,
     /// Whether the window was maximized when it last closed.
     pub window_maximized: bool,
+    /// Preferred microphone `DeviceId`; `None` follows the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone_device: Option<String>,
+    /// Preferred speaker `DeviceId`; `None` follows the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_device: Option<String>,
     /// Configuration for built-in ElevenLabs AI voice calls.
     pub ai_call: AiCallSettings,
 }
@@ -607,6 +613,8 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            microphone_device: None,
+            speaker_device: None,
             ai_call: AiCallSettings::default(),
         }
     }
@@ -1666,5 +1674,25 @@ mod giphy_tests {
             .ai_call
             .contact_overrides
             .contains_key("62811@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn audio_device_settings_default_to_none_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.microphone_device, None);
+        assert_eq!(legacy.speaker_device, None);
+        let default_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!default_json.contains("microphone_device"));
+        assert!(!default_json.contains("speaker_device"));
+
+        let configured = Settings {
+            microphone_device: Some("wasapi-mic-1".into()),
+            speaker_device: Some("wasapi-spk-2".into()),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&configured).unwrap();
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.microphone_device.as_deref(), Some("wasapi-mic-1"));
+        assert_eq!(parsed.speaker_device.as_deref(), Some("wasapi-spk-2"));
     }
 }

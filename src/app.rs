@@ -866,6 +866,10 @@ pub struct App {
     pub call_devices: crate::calls::DeviceList,
     /// Whether the call screen shows its device pickers.
     pub call_devices_open: bool,
+    /// Background speaker/microphone tester for Settings -> Audio.
+    pub audio_tester: crate::audio::AudioTester,
+    /// One-shot scroll request to focus the Audio section on the Settings page.
+    pub scroll_to_audio_settings: bool,
     /// Whether the full call screen is put aside so a chat can be read while
     /// the call runs. The call itself is untouched; a bar offers the way back.
     pub call_surface_hidden: bool,
@@ -1464,6 +1468,7 @@ impl App {
             })
             .ok();
         let folder = app.settings.download_folder.clone();
+        crate::audio::set_output_device(app.settings.speaker_device.clone());
         for account in &app.accounts {
             account
                 .backend
@@ -1471,6 +1476,10 @@ impl App {
             account.backend.send(Command::SetKeepChatsArchived(
                 app.settings.keep_chats_archived,
             ));
+            account.backend.send(Command::SetAudioDevices {
+                microphone: app.settings.microphone_device.clone(),
+                speaker: app.settings.speaker_device.clone(),
+            });
         }
         let login_waker = waker.clone();
         app.login_item.read(move || login_waker.wake());
@@ -1757,6 +1766,8 @@ impl App {
             call_surface_until: None,
             call_devices: crate::calls::DeviceList::default(),
             call_devices_open: false,
+            audio_tester: crate::audio::AudioTester::new(),
+            scroll_to_audio_settings: false,
             call_surface_hidden: false,
             call_fullscreen: false,
             call_notified: None,
@@ -2098,6 +2109,10 @@ impl App {
         account.backend.send(Command::SetKeepChatsArchived(
             self.settings.keep_chats_archived,
         ));
+        account.backend.send(Command::SetAudioDevices {
+            microphone: self.settings.microphone_device.clone(),
+            speaker: self.settings.speaker_device.clone(),
+        });
         self.account_before_adding = Some(self.account().id.clone());
         self.park_composer();
         self.clear_account_ui();
@@ -7437,6 +7452,12 @@ impl App {
                     let token = self.storage_token;
                     self.backend.send(Command::LoadStorageStats { token });
                 }
+                if page == Page::Settings && self.page != Page::Settings {
+                    self.backend.send(Command::RefreshCallDevices);
+                }
+                if page != Page::Settings && self.audio_tester.is_running() {
+                    self.audio_tester.stop();
+                }
                 // The Calls page reads the account's calls as it opens, and
                 // opens on the call history rather than the new-call list.
                 if page == Page::Calls {
@@ -7508,6 +7529,11 @@ impl App {
             | Action::SetCallMicrophone(_)
             | Action::SetCallSpeaker(_)
             | Action::SetCallCameraDevice(_)
+            | Action::RefreshAudioDevices
+            | Action::OpenAudioSettings
+            | Action::TestSpeaker
+            | Action::TestMicrophone
+            | Action::StopAudioTest
             | Action::LeaveCallSurface
             | Action::ReturnToCall
             | Action::ToggleCallFullscreen => {}
@@ -8639,10 +8665,16 @@ impl App {
                     let recorder = if self.backend.is_offline() {
                         Recorder::simulated(self.waker.clone())
                     } else {
-                        Recorder::start(self.waker.clone())
+                        Recorder::start_on(
+                            self.waker.clone(),
+                            self.settings.microphone_device.clone(),
+                        )
                     };
                     #[cfg(not(any(test, feature = "demo")))]
-                    let recorder = Recorder::start(self.waker.clone());
+                    let recorder = Recorder::start_on(
+                        self.waker.clone(),
+                        self.settings.microphone_device.clone(),
+                    );
                     self.recording = Some(recorder);
                 }
             }

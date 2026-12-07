@@ -28,13 +28,15 @@ fn rate() -> NonZero<u32> {
 
 mod microphone;
 mod output;
+mod tester;
 
 /// What a call's speaker and microphone are called in the system's volume mixer.
 const CALL_STREAM: &str = "Call";
 
 pub use microphone::{Microphone, microphones};
 pub(crate) use output::{MixOutput, Monitor};
-pub use output::{Output, open_output};
+pub use output::{Output, open_output, set_output_device};
+pub use tester::{AudioTestPhase, AudioTester};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -633,6 +635,7 @@ type Outcome = Arc<Mutex<Option<Result<Vec<f32>, String>>>>;
 
 /// Records until told to stop, pushing a level per 50 ms and calling the
 /// wake function after each, and returns the mono 48 kHz samples.
+#[cfg(any(test, feature = "demo"))]
 type Take = fn(&AtomicBool, &Live, &dyn Fn()) -> Result<Vec<f32>, String>;
 
 /// What a take shows while it records: a loudness per 50 ms, and when the
@@ -674,9 +677,22 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start(waker: Waker) -> Self {
-        Self::spawn(waker, record)
+        Self::start_on(waker, None)
     }
 
+    /// Records from the chosen microphone `DeviceId` (`None` = system default, falling back to
+    /// the default if the saved device is unplugged).
+    pub fn start_on(waker: Waker, device: Option<String>) -> Self {
+        Self::spawn_with(waker, move |stop, live, wake| {
+            record_from(
+                move || open_microphone_on(device.as_deref()),
+                STALLED_MICROPHONE,
+                stop,
+                live,
+                wake,
+            )
+        })
+    }
     /// Records a synthetic voice instead of the microphone, at the pace a
     /// real take would, for offline demos: the waveform grows while it runs
     /// and sending it yields that many seconds of a speech-like tone.
@@ -685,7 +701,15 @@ impl Recorder {
         Self::spawn(waker, rehearse)
     }
 
+    #[cfg(any(test, feature = "demo"))]
     fn spawn(waker: Waker, body: Take) -> Self {
+        Self::spawn_with(waker, body)
+    }
+
+    fn spawn_with<F>(waker: Waker, body: F) -> Self
+    where
+        F: FnOnce(&AtomicBool, &Live, &dyn Fn()) -> Result<Vec<f32>, String> + Send + 'static,
+    {
         let stop = Arc::new(AtomicBool::new(false));
         let live: Arc<Live> = Default::default();
         let stepped = Arc::new(AtomicBool::new(false));
@@ -844,18 +868,27 @@ fn rehearse(stop: &AtomicBool, live: &Live, wake: &dyn Fn()) -> Result<Vec<f32>,
     Ok(samples)
 }
 
-fn record(stop: &AtomicBool, live: &Live, wake: &dyn Fn()) -> Result<Vec<f32>, String> {
-    record_from(open_microphone, STALLED_MICROPHONE, stop, live, wake)
-}
-
-/// Opens the default microphone, with its channel count and sample rate.
-fn open_microphone() -> Result<(Microphone, u16, u32), String> {
-    let microphone = Microphone::open(fastframe_audio::Device::Default, "voice recording", false)?;
+/// Opens the chosen microphone (or system default when `None` or unavailable), returning its
+/// channel count and sample rate.
+fn open_microphone_on(device: Option<&str>) -> Result<(Microphone, u16, u32), String> {
+    let target = match device.filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let available = microphones()
+                .map(|list| list.iter().any(|(listed, _)| listed == id))
+                .unwrap_or(false);
+            if available {
+                fastframe_audio::Device::Id(fastframe_audio::DeviceId::new(id))
+            } else {
+                fastframe_audio::Device::Default
+            }
+        }
+        None => fastframe_audio::Device::Default,
+    };
+    let microphone = Microphone::open(target, "voice recording", false)?;
     let channels = microphone.channels();
     let rate = microphone.rate();
     Ok((microphone, channels, rate))
 }
-
 /// Records from the microphone `open` returns, as mono 48 kHz samples.
 ///
 /// The microphone is opened and read on a thread of its own, which may wait

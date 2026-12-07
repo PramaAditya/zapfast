@@ -998,6 +998,8 @@ pub async fn run(
         call: None,
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
+        preferred_microphone: None,
+        preferred_speaker: None,
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -1680,6 +1682,10 @@ struct Worker {
     /// The devices the call screen was last handed, kept so a device that goes away can be named
     /// by the description the user saw in the picker rather than by its node name.
     call_devices: crate::calls::DeviceList,
+    /// Preferred microphone `DeviceId` from Settings (`None` = system default).
+    preferred_microphone: Option<String>,
+    /// Preferred speaker `DeviceId` from Settings (`None` = system default).
+    preferred_speaker: Option<String>,
     mcp_sends: HashMap<ChatId, Vec<oneshot::Sender<mcp::SendMessageResponse>>>,
     mcp_downloads: HashMap<(ChatId, String), Vec<oneshot::Sender<mcp::DownloadMediaResponse>>>,
     last_ai_call: Option<mcp::AiCallSnapshot>,
@@ -7256,6 +7262,13 @@ impl Worker {
             Command::SetCallMicrophone(device) => self.set_call_microphone(device),
             Command::SetCallSpeaker(device) => self.set_call_speaker(device),
             Command::SetCallCameraDevice(device) => self.set_call_camera_device(device).await,
+            Command::SetAudioDevices {
+                microphone,
+                speaker,
+            } => {
+                self.preferred_microphone = microphone;
+                self.preferred_speaker = speaker;
+            }
             Command::RefreshCallDevices => {
                 self.emit_call_devices().await;
             }
@@ -20077,6 +20090,8 @@ mod receipt_tests {
             call: None,
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
+            preferred_microphone: None,
+            preferred_speaker: None,
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,
