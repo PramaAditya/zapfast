@@ -223,7 +223,15 @@ fn ensure_bridge_and_post_with_visibility(
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(exe);
         if !show_ui {
-            cmd.arg("--start-hidden");
+            let use_headless = std::env::var("ZAPFAST_HEADLESS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+                || std::env::var("SSH_CONNECTION").is_ok();
+            if use_headless {
+                cmd.arg("--headless");
+            } else {
+                cmd.arg("--start-hidden");
+            }
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -906,6 +914,51 @@ impl McpState {
                 )?;
                 serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
             }
+            "start_whatsapp_login" => {
+                let mode = arg_str(args, "mode").unwrap_or("qr");
+                let phone = arg_str(args, "phone");
+                let wait_secs = args
+                    .get("wait_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15)
+                    .min(60);
+                let payload = json!({
+                    "mode": mode,
+                    "phone": phone,
+                    "account": account,
+                });
+                let (_, mut resp) = ensure_bridge_and_post(
+                    "/api/login/start",
+                    &payload,
+                    Duration::from_secs(20),
+                )?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
+                while std::time::Instant::now() < deadline {
+                    let st = resp.get("status").and_then(Value::as_str).unwrap_or("");
+                    if st == "connected" || st == "waiting_qr" || st == "waiting_pair_code" || st == "error" {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    let status_payload = json!({ "account": account });
+                    if let Ok((_, next)) = ensure_bridge_and_post(
+                        "/api/login/status",
+                        &status_payload,
+                        Duration::from_secs(10),
+                    ) {
+                        resp = next;
+                    }
+                }
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            }
+            "get_whatsapp_login_status" => {
+                let payload = json!({ "account": account });
+                let (_, resp) = ensure_bridge_and_post(
+                    "/api/login/status",
+                    &payload,
+                    Duration::from_secs(15),
+                )?;
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+            }
             other => Err(format!("Unknown tool: {other}")),
         }
     }
@@ -1256,6 +1309,29 @@ fn tools_schema() -> Value {
                     "has_video": { "type": "boolean", "description": "Optional filter for video calls (true) or audio-only calls (false)" },
                     "include_transcript": { "type": "boolean", "default": true, "description": "Include transcript_text in results (default true)" },
                     "limit": { "type": "integer", "default": 20, "maximum": 100, "description": "Maximum number of recordings to return (default 20, max 100)" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "start_whatsapp_login",
+            "description": "Start headless WhatsApp login via QR code (returns qr_svg, qr_ascii, and qr_code) or phone pairing code (mode='phone' with phone='628...' returns an 8-character code to enter in WhatsApp Linked Devices).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["qr", "phone"], "default": "qr" },
+                    "phone": { "type": "string", "description": "Phone number with country code (e.g. '6281234567890') when mode='phone'" },
+                    "wait_secs": { "type": "integer", "default": 15, "maximum": 60, "description": "Seconds to wait for QR/pairing code (default 15)" },
+                    "account": { "type": "string", "description": "Optional account selector" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "get_whatsapp_login_status",
+            "description": "Check current WhatsApp login/connection status and retrieve the latest QR code (qr_svg, qr_ascii) or 8-character phone pairing code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Optional account selector" }
                 }
             }
         }));

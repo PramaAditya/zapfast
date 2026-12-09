@@ -149,6 +149,13 @@ pub(super) enum McpCommand {
         req: ControlAiCallRequest,
         reply: oneshot::Sender<ActionResponse>,
     },
+    StartLogin {
+        req: LoginStartRequest,
+        reply: oneshot::Sender<LoginStatusResponse>,
+    },
+    GetLoginStatus {
+        reply: oneshot::Sender<LoginStatusResponse>,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -160,6 +167,29 @@ pub(super) struct StatusResponse {
     pub me_pn: Option<String>,
     pub me_name: Option<String>,
     pub archive_path: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoginStartRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct LoginStatusResponse {
+    pub success: bool,
+    pub status: String,
+    pub connected: bool,
+    pub me_pn: Option<String>,
+    pub me_name: Option<String>,
+    pub qr_code: Option<String>,
+    pub qr_svg: Option<String>,
+    pub qr_ascii: Option<String>,
+    pub pair_code: Option<String>,
+    pub pairing_phone: Option<String>,
+    pub message: String,
 }
 
 #[derive(Serialize)]
@@ -1238,6 +1268,32 @@ async fn route_request(method: &str, raw_path: &str, body: &[u8]) -> (u16, Vec<u
                 Err(_) => json_error(500, "Worker dropped request"),
             }
         }
+        "/api/login/start" => {
+            let req = serde_json::from_slice::<LoginStartRequest>(body).unwrap_or(
+                LoginStartRequest {
+                    mode: None,
+                    phone: None,
+                },
+            );
+            let (reply, rx) = oneshot::channel();
+            if tx.send(McpCommand::StartLogin { req, reply }).is_err() {
+                return json_error(500, "Worker unavailable");
+            }
+            match rx.await {
+                Ok(res) => json_ok(&res),
+                Err(_) => json_error(500, "Worker dropped request"),
+            }
+        }
+        "/api/login/status" => {
+            let (reply, rx) = oneshot::channel();
+            if tx.send(McpCommand::GetLoginStatus { reply }).is_err() {
+                return json_error(500, "Worker unavailable");
+            }
+            match rx.await {
+                Ok(res) => json_ok(&res),
+                Err(_) => json_error(500, "Worker dropped request"),
+            }
+        }
         _ => json_error(404, "Not found"),
     }
 }
@@ -1668,6 +1724,13 @@ impl Worker {
                 let resp = self.mcp_control_ai_call(req).await;
                 let _ = reply.send(resp);
             }
+            McpCommand::StartLogin { req, reply } => {
+                let resp = self.mcp_start_login(req);
+                let _ = reply.send(resp);
+            }
+            McpCommand::GetLoginStatus { reply } => {
+                let _ = reply.send(self.mcp_login_status());
+            }
         }
     }
 
@@ -1706,6 +1769,105 @@ impl Worker {
             error: snap.error.clone(),
             transcript: snap.transcript.clone(),
         }
+    }
+
+    fn mcp_login_status(&self) -> LoginStatusResponse {
+        let connected = self.connected_client().is_some();
+        if connected {
+            return LoginStatusResponse {
+                success: true,
+                status: "connected".to_owned(),
+                connected: true,
+                me_pn: self.me_pn.clone(),
+                me_name: self.me_name.clone(),
+                qr_code: None,
+                qr_svg: None,
+                qr_ascii: None,
+                pair_code: None,
+                pairing_phone: None,
+                message: "WhatsApp is connected.".to_owned(),
+            };
+        }
+        if let Some(code) = self.pair_code.clone() {
+            return LoginStatusResponse {
+                success: true,
+                status: "waiting_pair_code".to_owned(),
+                connected: false,
+                me_pn: self.me_pn.clone(),
+                me_name: self.me_name.clone(),
+                qr_code: None,
+                qr_svg: None,
+                qr_ascii: None,
+                pair_code: Some(code.clone()),
+                pairing_phone: self.pairing_phone.clone(),
+                message: format!("Enter pairing code {code} in WhatsApp -> Linked Devices -> Link with phone number."),
+            };
+        }
+        if let Some(qr_text) = self.qr.clone() {
+            let qr_obj = crate::qr::Qr::encode(&qr_text);
+            let qr_svg = qr_obj.as_ref().map(crate::qr::Qr::to_svg);
+            let qr_ascii = qr_obj.as_ref().map(crate::qr::Qr::to_ascii);
+            return LoginStatusResponse {
+                success: true,
+                status: "waiting_qr".to_owned(),
+                connected: false,
+                me_pn: self.me_pn.clone(),
+                me_name: self.me_name.clone(),
+                qr_code: Some(qr_text),
+                qr_svg,
+                qr_ascii,
+                pair_code: None,
+                pairing_phone: None,
+                message: "Scan the QR code in WhatsApp -> Linked Devices.".to_owned(),
+            };
+        }
+        LoginStatusResponse {
+            success: true,
+            status: "connecting".to_owned(),
+            connected: false,
+            me_pn: self.me_pn.clone(),
+            me_name: self.me_name.clone(),
+            qr_code: None,
+            qr_svg: None,
+            qr_ascii: None,
+            pair_code: None,
+            pairing_phone: self.pairing_phone.clone(),
+            message: "Waiting for WhatsApp QR code or connection...".to_owned(),
+        }
+    }
+
+    fn mcp_start_login(&mut self, req: LoginStartRequest) -> LoginStatusResponse {
+        if self.connected_client().is_some() {
+            return self.mcp_login_status();
+        }
+        let mode = req.mode.as_deref().unwrap_or("qr").to_ascii_lowercase();
+        if mode == "phone" {
+            if let Some(phone) = req.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = self.commands.send(Command::PairWithPhone(phone.to_owned()));
+                let mut resp = self.mcp_login_status();
+                resp.status = "requesting_pair_code".to_owned();
+                resp.pairing_phone = Some(phone.to_owned());
+                resp.message = format!("Requested WhatsApp pairing code for {phone}.");
+                return resp;
+            }
+            return LoginStatusResponse {
+                success: false,
+                status: "error".to_owned(),
+                connected: false,
+                me_pn: None,
+                me_name: None,
+                qr_code: None,
+                qr_svg: None,
+                qr_ascii: None,
+                pair_code: None,
+                pairing_phone: None,
+                message: "mode='phone' requires a 'phone' number (e.g. '6281234567890').".to_owned(),
+            };
+        }
+        if self.qr.is_none() {
+            let _ = self.commands.send(Command::Relink);
+        }
+        self.mcp_login_status()
     }
 
     async fn mcp_start_ai_call(&mut self, req: StartAiCallRequest) -> AiCallStatusResponse {

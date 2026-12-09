@@ -19,6 +19,9 @@ struct Cli {
     /// and ZapFast keeps running in the background. For login autostart.
     #[arg(long)]
     start_hidden: bool,
+    /// Run only the background WhatsApp worker and MCP bridge without opening a GUI window.
+    #[arg(long)]
+    headless: bool,
 
     /// Start with offline sample chats.
     #[cfg(feature = "demo")]
@@ -255,13 +258,13 @@ fn run() -> eframe::Result<()> {
         let verb = match (&target, &invite) {
             (Some(request), _) => request.verb(),
             (None, Some(code)) => format!("invite {code}"),
-            (None, None) if cli.start_hidden => "ping".to_owned(),
+            (None, None) if cli.start_hidden || cli.headless => "ping".to_owned(),
             (None, None) => "show".to_owned(),
         };
         match single_instance::acquire(&discovered.runtime, &waker, &verb) {
             single_instance::Outcome::Only(guard) => Some(guard),
             single_instance::Outcome::Surfaced
-                if cli.start_hidden && target.is_none() && invite.is_none() =>
+                if (cli.start_hidden || cli.headless) && target.is_none() && invite.is_none() =>
             {
                 eprintln!("ZapFast is already running");
                 return Ok(());
@@ -353,9 +356,12 @@ fn run() -> eframe::Result<()> {
     fastframe_titlebar::set_enabled(custom_titlebar);
     // A Cargo build has no application bundle to supply its Dock icon.
     #[cfg(target_os = "macos")]
-    if let Err(error) = fastframe_dock::set_icon(include_bytes!("../packaging/macos/icon-1024.png"))
-    {
-        log::warn!("could not set the Dock icon: {error}");
+    if !cli.headless {
+        if let Err(error) =
+            fastframe_dock::set_icon(include_bytes!("../packaging/macos/icon-1024.png"))
+        {
+            log::warn!("could not set the Dock icon: {error}");
+        }
     }
     let demo_persistence = demo.then(|| dirs.state.join("window.ron"));
 
@@ -363,9 +369,37 @@ fn run() -> eframe::Result<()> {
     let mut app = if demo {
         app::App::headless(dirs, settings).0
     } else {
-        app::App::new(&waker, dirs, settings, app::AppOptions { tray: true })
-            .map_err(|error| eframe::Error::AppCreation(error.into()))?
+        app::App::new(
+            &waker,
+            dirs,
+            settings,
+            app::AppOptions {
+                tray: !cli.headless,
+            },
+        )
+        .map_err(|error| eframe::Error::AppCreation(error.into()))?
     };
+    if cli.headless {
+        log::info!("ZapFast running in headless mode (no GUI window; send `zapfast quit` to stop)");
+        let commands = instance.as_ref().map(|guard| guard.commands());
+        loop {
+            if let Some(queue) = &commands {
+                let drained: Vec<_> = queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                    .collect();
+                for cmd in drained {
+                    if matches!(cmd, single_instance::ControlCommand::Quit) {
+                        log::info!("Received quit command in headless mode; shutting down");
+                        drop(app);
+                        return Ok(());
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
     if cli.verbose {
         app.update_arguments.push("--verbose".into());
     }

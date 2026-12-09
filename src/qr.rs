@@ -53,6 +53,67 @@ impl Qr {
             }
         }
     }
+
+    /// Renders the QR code as a compact, crisp standalone SVG string.
+    pub fn to_svg(&self) -> String {
+        let total = self.width + 2 * QUIET;
+        let mut out = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\"><rect width=\"{total}\" height=\"{total}\" fill=\"#fff\"/><path fill=\"#000\" d=\""
+        );
+        for y in 0..self.width {
+            let mut x = 0;
+            while x < self.width {
+                if !self.dark[y * self.width + x] {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < self.width && self.dark[y * self.width + x] {
+                    x += 1;
+                }
+                let px = start + QUIET;
+                let py = y + QUIET;
+                let w = x - start;
+                out.push_str(&format!("M{px} {py}h{w}v1h-{w}z"));
+            }
+        }
+        out.push_str("\"/></svg>");
+        out
+    }
+
+    /// Renders the QR code using compact Unicode half-blocks scannable in any terminal.
+    pub fn to_ascii(&self) -> String {
+        let quiet = 2usize;
+        let total = self.width + 2 * quiet;
+        let is_dark = |x: usize, y: usize| -> bool {
+            if x < quiet || y < quiet || x >= quiet + self.width || y >= quiet + self.width {
+                false
+            } else {
+                self.dark[(y - quiet) * self.width + (x - quiet)]
+            }
+        };
+        let mut lines = Vec::new();
+        let mut y = 0;
+        while y < total {
+            let mut line = String::with_capacity(total);
+            for x in 0..total {
+                let top = is_dark(x, y);
+                let bot = if y + 1 < total { is_dark(x, y + 1) } else { false };
+                // Invert for dark terminals or use standard black-on-white blocks:
+                // White background = '█', black module = ' ' (works best on dark terminals).
+                let ch = match (top, bot) {
+                    (true, true) => ' ',
+                    (true, false) => '▄',
+                    (false, true) => '▀',
+                    (false, false) => '█',
+                };
+                line.push(ch);
+            }
+            lines.push(line);
+            y += 2;
+        }
+        lines.join("\n")
+    }
 }
 
 #[cfg(test)]

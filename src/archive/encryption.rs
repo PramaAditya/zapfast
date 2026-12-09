@@ -27,12 +27,82 @@ fn plaintext(path: &Path) -> Result<bool> {
 pub(super) fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     let parent = path.parent().context("Archive has no parent directory")?;
     fs::create_dir_all(parent)?;
-    let store = platform_store()?;
-    let entry = store
-        .build("rocks.zapfast.ZapFast", &identity_for(parent)?, None)
-        .map_err(keyring_error)
-        .context("The OS keyring could not open ZapFast's archive key")?;
-    key_from_entry(path, &entry)
+    if let Ok(env_val) = std::env::var("ZAPFAST_ARCHIVE_KEY") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(derive_env_key(trimmed));
+        }
+    }
+    let keyfile = parent.join(".archive.key");
+    if keyfile.is_file() {
+        return read_keyfile(&keyfile);
+    }
+    match platform_store().and_then(|store| {
+        let entry = store
+            .build("rocks.zapfast.ZapFast", &identity_for(parent)?, None)
+            .map_err(keyring_error)
+            .context("The OS keyring could not open ZapFast's archive key")?;
+        key_from_entry(path, &entry)
+    }) {
+        Ok(key) => Ok(key),
+        Err(keyring_err) => {
+            // Headless/SSH macOS & Linux environments often have a locked OS keyring.
+            // Fall back to a 0600 local keyfile when creating or opening an archive.
+            if plaintext(path)? {
+                log::warn!(
+                    "OS keyring unavailable ({keyring_err:#}); using local keyfile {}",
+                    keyfile.display()
+                );
+                create_keyfile(&keyfile)
+            } else {
+                Err(keyring_err)
+            }
+        }
+    }
+}
+
+fn derive_env_key(val: &str) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    if val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
+        for (i, chunk) in val.as_bytes().chunks_exact(2).enumerate() {
+            if let Ok(s) = std::str::from_utf8(chunk)
+                && let Ok(byte) = u8::from_str_radix(s, 16)
+            {
+                key[i] = byte;
+            }
+        }
+        return key;
+    }
+    let digest = Sha256::digest(val.as_bytes());
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn read_keyfile(keyfile: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(
+        fs::read(keyfile).with_context(|| format!("Could not read {}", keyfile.display()))?,
+    );
+    ensure!(
+        bytes.len() == 32,
+        "Local archive keyfile {} is invalid (expected 32 bytes)",
+        keyfile.display()
+    );
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+fn create_keyfile(keyfile: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(key.as_mut()).context("Could not generate an archive key")?;
+    fs::write(keyfile, key.as_ref())
+        .with_context(|| format!("Could not write {}", keyfile.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(keyfile, fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
 }
 
 /// Copies the keyring entry when an archive moves to another folder.
