@@ -1480,6 +1480,9 @@ impl App {
                 microphone: app.settings.microphone_device.clone(),
                 speaker: app.settings.speaker_device.clone(),
             });
+            account.backend.send(Command::SetCallRecordingSettings(
+                app.settings.call_recording.clone(),
+            ));
         }
         let login_waker = waker.clone();
         app.login_item.read(move || login_waker.wake());
@@ -2113,6 +2116,9 @@ impl App {
             microphone: self.settings.microphone_device.clone(),
             speaker: self.settings.speaker_device.clone(),
         });
+        account.backend.send(Command::SetCallRecordingSettings(
+            self.settings.call_recording.clone(),
+        ));
         self.account_before_adding = Some(self.account().id.clone());
         self.park_composer();
         self.clear_account_ui();
@@ -4943,6 +4949,82 @@ impl App {
                     self.timer_saving.remove(&chat);
                 }
             }
+            Event::CallRecordingUpdated(snapshot) => {
+                self.handle_call_recording_updated(snapshot);
+            }
+            Event::CallRecordingSaved(row) => {
+                let has_video = row.has_video;
+                let chat_id = row.chat_id.clone();
+                if let Some(msg_id) = row.call_message_id.clone() {
+                    self.recorded_call_messages
+                        .entry(chat_id.clone())
+                        .or_default()
+                        .insert(msg_id, row.id.clone());
+                }
+                let list = self.contact_recordings.entry(chat_id).or_default();
+                list.retain(|existing| existing.id != row.id);
+                list.insert(0, row);
+                self.recorded_contacts_loaded = false;
+                if self.call_filter == crate::model::CallFilter::Recorded {
+                    let include_locked = self.locked_folder_open();
+                    self.backend
+                        .send(Command::LoadRecordedContacts { include_locked });
+                }
+                if !self.events_hidden {
+                    let msg = if has_video {
+                        "Call recording saved (video + audio)"
+                    } else {
+                        "Call recording saved"
+                    };
+                    self.toast(msg);
+                }
+            }
+            Event::CallRecordingFailed(error) => {
+                if !self.events_hidden {
+                    self.toast_error(error);
+                }
+            }
+            Event::ContactRecordings {
+                chat_id,
+                recordings,
+                call_message_ids,
+            } => {
+                self.contact_recordings.insert(chat_id.clone(), recordings);
+                self.recorded_call_messages
+                    .insert(chat_id, call_message_ids);
+            }
+            Event::RecordedContacts(contacts) => {
+                self.recorded_contacts = contacts;
+                self.recorded_contacts_loaded = true;
+            }
+            Event::RecordingUpdated(row) => {
+                let list = self
+                    .contact_recordings
+                    .entry(row.chat_id.clone())
+                    .or_default();
+                if let Some(slot) = list.iter_mut().find(|existing| existing.id == row.id) {
+                    *slot = row;
+                } else {
+                    list.insert(0, row);
+                }
+            }
+            Event::RecordingDeleted { id, chat_id } => {
+                if let Some(list) = self.contact_recordings.get_mut(&chat_id) {
+                    list.retain(|row| row.id != id);
+                }
+                if let Some(map) = self.recorded_call_messages.get_mut(&chat_id) {
+                    map.retain(|_, rec_id| rec_id != &id);
+                }
+                self.recorded_contacts_loaded = false;
+                if self.call_filter == crate::model::CallFilter::Recorded {
+                    let include_locked = self.locked_folder_open();
+                    self.backend
+                        .send(Command::LoadRecordedContacts { include_locked });
+                }
+                if !self.events_hidden {
+                    self.toast("Recording deleted");
+                }
+            }
             Event::Error(message) => {
                 self.sticker_import_pending = false;
                 // The worker sends the English catalog key. `gettext` only
@@ -5476,9 +5558,13 @@ impl App {
                 view: InfoView::Overview,
             });
             self.request_info_media();
+            self.backend
+                .send(Command::LoadContactRecordings(self.info.as_ref().unwrap().chat.clone()));
         } else if let Some(info) = self.info.as_mut() {
             info.view = InfoView::Overview;
+            let info_chat = info.chat.clone();
             self.request_info_media_if_unloaded();
+            self.backend.send(Command::LoadContactRecordings(info_chat));
         }
     }
 
@@ -6355,6 +6441,8 @@ impl App {
         // Read again on every open: a pin that expired while the chat was
         // closed leaves the line under the header.
         self.backend.send(Command::LoadPins(id.clone()));
+        self.backend
+            .send(Command::LoadContactRecordings(id.clone()));
         if self
             .conversations
             .get(&id)
@@ -7462,6 +7550,9 @@ impl App {
                 // opens on the call history rather than the new-call list.
                 if page == Page::Calls {
                     self.backend.send(Command::LoadCallLog);
+                    self.backend.send(Command::LoadRecordedContacts {
+                        include_locked: self.locked_folder_open(),
+                    });
                     if self.page != Page::Calls {
                         self.new_call = false;
                         self.picked_call = None;
@@ -7536,7 +7627,11 @@ impl App {
             | Action::StopAudioTest
             | Action::LeaveCallSurface
             | Action::ReturnToCall
-            | Action::ToggleCallFullscreen => {}
+            | Action::ToggleCallFullscreen
+            | Action::StartCallRecording(_)
+            | Action::PauseCallRecording
+            | Action::ResumeCallRecording
+            | Action::StopCallRecording => {}
             Action::PickCall { chat, message } => {
                 self.new_call = false;
                 self.picked_call = Some((chat.clone(), message.clone()));
@@ -9294,6 +9389,11 @@ impl App {
                     self.account_mut().settings.call_filter = key;
                     self.account_mut().mark_settings_dirty();
                 }
+                if filter == crate::model::CallFilter::Recorded {
+                    self.backend.send(Command::LoadRecordedContacts {
+                        include_locked: self.locked_folder_open(),
+                    });
+                }
             }
             Action::JoinGroup => {
                 use crate::model::InviteState;
@@ -9589,18 +9689,80 @@ impl App {
                 self.refocus_composer(ctx);
             }
             Action::ShowInfo(view) => {
+                let mut load_recordings_for = None;
                 if let Some(info) = self.info.as_mut() {
                     // The keyboard follows the view: Back after the media row
                     // opened the media view, the row after Back closed it.
                     self.info_focus = match (info.view, view) {
-                        (InfoView::Overview, InfoView::Media(_) | InfoView::Permissions) => {
-                            Some(InfoFocus::Back)
-                        }
+                        (
+                            InfoView::Overview,
+                            InfoView::Media(_) | InfoView::Permissions | InfoView::Recordings,
+                        ) => Some(InfoFocus::Back),
                         (InfoView::Media(_), InfoView::Overview) => Some(InfoFocus::MediaRow),
                         _ => None,
                     };
                     info.view = view;
+                    if view == InfoView::Recordings {
+                        load_recordings_for = Some(info.chat.clone());
+                    }
                 }
+                if let Some(chat) = load_recordings_for {
+                    self.backend.send(Command::LoadContactRecordings(chat));
+                }
+            }
+            Action::OpenContactRecordings(chat) => {
+                if self.open_chat.as_deref() != Some(chat.as_str()) {
+                    self.open_chat(chat.clone());
+                }
+                if self.page != Page::Calls {
+                    self.page = Page::Chats;
+                }
+                self.open_info(chat.clone());
+                if let Some(info) = self.info.as_mut() {
+                    info.view = InfoView::Recordings;
+                }
+                self.backend.send(Command::LoadContactRecordings(chat));
+            }
+            Action::LoadContactRecordings(chat) => {
+                self.backend.send(Command::LoadContactRecordings(chat));
+            }
+            Action::LoadRecordedContacts => {
+                let include_locked = self.locked_folder_open();
+                self.backend
+                    .send(Command::LoadRecordedContacts { include_locked });
+            }
+            Action::TranscribeRecording {
+                id,
+                contact_name,
+                language,
+            } => {
+                self.backend.send(Command::TranscribeRecording {
+                    id,
+                    contact_name,
+                    language,
+                });
+            }
+            Action::DeleteRecording { id } => {
+                if matches!(self.dialog, Some(Dialog::ConfirmDeleteRecording { .. })) {
+                    self.dialog = None;
+                }
+                self.backend.send(Command::DeleteRecording { id });
+            }
+            Action::RevealRecording(path) => {
+                self.reveal_recording_path(&path);
+            }
+            Action::CopyRecordingPath(path) => {
+                ctx.copy_text(path.to_string_lossy().into_owned());
+                self.toast("Copied file path");
+            }
+            Action::CopyRecordingTranscript(text) => {
+                ctx.copy_text(text);
+                self.toast("Copied transcript");
+            }
+            Action::SetCallRecordingSettings(settings) => {
+                self.settings.call_recording = settings;
+                self.mark_settings_dirty();
+                self.sync_call_recording_settings_to_backends();
             }
             Action::RetryInfoMedia => self.request_info_media(),
             Action::CloseContactEdit => self.contact_edit = None,
@@ -11001,7 +11163,49 @@ impl App {
             self.toast_error(error);
             return;
         }
-        self.tell_played(message);
+        if !message.starts_with("rec:") {
+            self.tell_played(message);
+        }
+    }
+
+    fn reveal_recording_path(&mut self, path: &std::path::Path) {
+        #[cfg(target_os = "windows")]
+        if path.is_file() {
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(path.as_os_str());
+            if std::process::Command::new("explorer.exe").arg(arg).spawn().is_ok() {
+                return;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if path.is_file() {
+            if std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let folder = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            match path.parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => {
+                    self.toast_error("The recording folder is unavailable");
+                    return;
+                }
+            }
+        };
+        if folder.is_dir() {
+            if let Err(error) = open::that_detached(&folder) {
+                self.toast_error(format!("Could not open the folder: {error}"));
+            }
+        } else {
+            self.toast_error("The recording folder is unavailable");
+        }
     }
 
     /// Gives `chat` its own voice message speed, or `None` to follow

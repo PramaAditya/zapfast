@@ -252,6 +252,19 @@ impl App {
         }
     }
 
+    /// Updates live call recording telemetry from the call's account.
+    pub(crate) fn handle_call_recording_updated(
+        &mut self,
+        snapshot: crate::call_recording::RecordingSnapshot,
+    ) {
+        if self.call_account.as_ref() != Some(&self.account().id) {
+            return;
+        }
+        if let Some(call) = self.call.as_mut() {
+            call.recording = snapshot;
+        }
+    }
+
     /// Applies one call state from the backend of the account being handled.
     ///
     /// A finished call keeps its surface for a moment so the outcome can be
@@ -959,6 +972,18 @@ impl App {
                     self.set_call_fullscreen(ctx, fullscreen);
                 }
             }
+            Action::StartCallRecording(mode) => {
+                self.send_call_command(Command::StartCallRecording(mode));
+            }
+            Action::PauseCallRecording => {
+                self.send_call_command(Command::PauseCallRecording);
+            }
+            Action::ResumeCallRecording => {
+                self.send_call_command(Command::ResumeCallRecording);
+            }
+            Action::StopCallRecording => {
+                self.send_call_command(Command::StopCallRecording);
+            }
             other => return Some(other),
         }
         None
@@ -973,6 +998,16 @@ impl App {
                 microphone: microphone.clone(),
                 speaker: speaker.clone(),
             });
+        }
+    }
+
+    /// Sends the saved call-recording settings to every account's worker.
+    pub(super) fn sync_call_recording_settings_to_backends(&self) {
+        let cfg = self.settings.call_recording.clone();
+        for account in &self.accounts {
+            account
+                .backend
+                .send(Command::SetCallRecordingSettings(cfg.clone()));
         }
     }
 
@@ -1063,6 +1098,7 @@ mod tests {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         }
     }
 

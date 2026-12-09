@@ -260,6 +260,21 @@ impl Archive {
         }
         Ok(existing)
     }
+
+    pub fn repoint_recording_call_message(
+        &self,
+        chat_id: &str,
+        old_msg_id: &str,
+        new_msg_id: &str,
+    ) -> anyhow::Result<()> {
+        self.connection.execute(
+            "UPDATE call_recordings
+             SET call_message_id = ?3
+             WHERE chat_id = ?1 AND call_message_id = ?2",
+            params![chat_id, old_msg_id, new_msg_id],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -418,5 +433,26 @@ mod tests {
         assert_eq!(deleted, Some(updated));
         assert_eq!(archive.get_recording("r1").unwrap(), None);
         assert_eq!(archive.delete_recording("r1").unwrap(), None);
+    }
+
+    #[test]
+    fn repoint_recording_call_message_updates_matching_rows() {
+        let archive = Archive::in_memory().unwrap();
+        let mut row = sample_row("r1", "alice@s.whatsapp.net", 100, false);
+        row.call_message_id = Some("call:local-1".to_string());
+        archive.insert_recording(&row).unwrap();
+
+        archive
+            .repoint_recording_call_message(
+                "alice@s.whatsapp.net",
+                "call:local-1",
+                "server-msg-42",
+            )
+            .unwrap();
+        let ids = archive
+            .list_recorded_call_message_ids("alice@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(ids.get("server-msg-42").map(String::as_str), Some("r1"));
+        assert!(!ids.contains_key("call:local-1"));
     }
 }

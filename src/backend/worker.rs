@@ -1000,6 +1000,8 @@ pub async fn run(
         call_devices: crate::calls::DeviceList::default(),
         preferred_microphone: None,
         preferred_speaker: None,
+        call_recording_settings: crate::settings::CallRecordingSettings::default(),
+        recording_serial: 0,
         wa_sender,
         me_pn: None,
         me_lid: None,
@@ -1124,6 +1126,10 @@ pub async fn run(
             .call
             .as_ref()
             .and_then(|runtime| runtime.ai_updates.clone());
+        let recording_active = worker
+            .call
+            .as_ref()
+            .is_some_and(|runtime| runtime.recorder.is_some());
         tokio::select! {
             command = inbox.recv() => {
                 match command {
@@ -1201,6 +1207,13 @@ pub async fn run(
                     online,
                     succeeded,
                 } => worker.presence_sent(generation, online, succeeded),
+                RuntimeEvent::CallRecordingFinalized {
+                    result,
+                    contact_name,
+                } => worker.handle_recording_finalized(result, contact_name),
+                RuntimeEvent::RecordingTranscribed { id, result } => {
+                    worker.handle_recording_transcribed(id, result);
+                }
             },
             Some(event) = async {
                 match call_events.as_mut() {
@@ -1220,6 +1233,15 @@ pub async fn run(
                     None => std::future::pending().await,
                 }
             } => worker.emit_ai_call(ai_update).await,
+            _ = async {
+                if recording_active {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                worker.emit_recording_snapshot();
+            }
             _ = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
@@ -1281,6 +1303,16 @@ enum RuntimeEvent {
     FavoriteChatsRead { generation: u64, complete: bool },
     /// The one-time read of the phone's link preview setting finished.
     LinkPreviewsRead { generation: u64, complete: bool },
+    /// A stopped call recording finished finalizing on disk.
+    CallRecordingFinalized {
+        result: Result<crate::call_recording::FinishedRecording, String>,
+        contact_name: String,
+    },
+    /// A background ElevenLabs Scribe v3 transcription finished.
+    RecordingTranscribed {
+        id: String,
+        result: Result<(PathBuf, PathBuf, String), String>,
+    },
 }
 
 /// Renames an archive whose key is gone, with its SQLite side files, and
@@ -1686,6 +1718,10 @@ struct Worker {
     preferred_microphone: Option<String>,
     /// Preferred speaker `DeviceId` from Settings (`None` = system default).
     preferred_speaker: Option<String>,
+    /// Call recording preferences synced from Settings.
+    call_recording_settings: crate::settings::CallRecordingSettings,
+    /// Monotonic counter for unique recording IDs within this process.
+    recording_serial: u64,
     mcp_sends: HashMap<ChatId, Vec<oneshot::Sender<mcp::SendMessageResponse>>>,
     mcp_downloads: HashMap<(ChatId, String), Vec<oneshot::Sender<mcp::DownloadMediaResponse>>>,
     last_ai_call: Option<mcp::AiCallSnapshot>,
@@ -7273,6 +7309,23 @@ impl Worker {
                 self.emit_call_devices().await;
             }
             Command::LoadCallLog => self.emit_call_log(),
+            Command::StartCallRecording(mode) => self.start_call_recording(mode),
+            Command::PauseCallRecording => self.pause_call_recording(),
+            Command::ResumeCallRecording => self.resume_call_recording(),
+            Command::StopCallRecording => self.stop_call_recording(),
+            Command::LoadContactRecordings(chat) => self.load_contact_recordings(chat),
+            Command::LoadRecordedContacts { include_locked } => {
+                self.load_recorded_contacts(include_locked);
+            }
+            Command::TranscribeRecording {
+                id,
+                contact_name,
+                language,
+            } => self.start_transcription(id, contact_name, language),
+            Command::DeleteRecording { id } => self.delete_recording(id),
+            Command::SetCallRecordingSettings(settings) => {
+                self.call_recording_settings = settings;
+            }
             Command::RefreshPoll { chat, message } => self.refresh_poll(chat, message),
             Command::PollHistoryFailed {
                 chat,
@@ -20092,6 +20145,8 @@ mod receipt_tests {
             call_devices: crate::calls::DeviceList::default(),
             preferred_microphone: None,
             preferred_speaker: None,
+            call_recording_settings: crate::settings::CallRecordingSettings::default(),
+            recording_serial: 0,
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,

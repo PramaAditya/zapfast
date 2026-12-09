@@ -104,6 +104,8 @@ struct SharedState {
     snapshot: Mutex<AiCallUpdate>,
     /// Channel delivering snapshot updates to the worker / UI.
     updates_tx: async_channel::Sender<AiCallUpdate>,
+    /// Optional non-blocking call recording tap.
+    recording_tap: Option<crate::call_recording::RecordingTapHub>,
 }
 
 impl SharedState {
@@ -142,11 +144,29 @@ impl AiCallBridge {
     /// - `voip_mic_rx`: pass into `voip.call(&peer).audio(voip_mic_rx, voip_speaker_tx)`
     /// - `voip_speaker_tx`: pass into `voip.call(&peer).audio(voip_mic_rx, voip_speaker_tx)`
     /// - `updates_rx`: receive `AiCallUpdate` snapshots for the UI
+    #[allow(clippy::type_complexity)]
     pub fn spawn(
         generation: u64,
         config: AiCallLaunchConfig,
         phys_mic_rx: async_channel::Receiver<Vec<i16>>,
         phys_speaker_tx: async_channel::Sender<Vec<i16>>,
+    ) -> (
+        Self,
+        async_channel::Receiver<Vec<i16>>,
+        async_channel::Sender<Vec<i16>>,
+        async_channel::Receiver<AiCallUpdate>,
+    ) {
+        Self::spawn_with_tap(generation, config, phys_mic_rx, phys_speaker_tx, None)
+    }
+
+    /// Spawns the audio router around the physical mic/speaker channels with an optional recording tap.
+    #[allow(clippy::type_complexity)]
+    pub fn spawn_with_tap(
+        generation: u64,
+        config: AiCallLaunchConfig,
+        phys_mic_rx: async_channel::Receiver<Vec<i16>>,
+        phys_speaker_tx: async_channel::Sender<Vec<i16>>,
+        recording_tap: Option<crate::call_recording::RecordingTapHub>,
     ) -> (
         Self,
         async_channel::Receiver<Vec<i16>>,
@@ -181,6 +201,7 @@ impl AiCallBridge {
             el_session: Mutex::new(None),
             snapshot: Mutex::new(initial),
             updates_tx,
+            recording_tap,
         });
         shared.publish();
 
@@ -376,6 +397,9 @@ async fn peer_rx_loop(
                 let Ok(peer_frame) = frame else {
                     return;
                 };
+                if let Some(tap) = &shared.recording_tap {
+                    tap.push_remote_audio(&peer_frame);
+                }
                 match shared.mode() {
                     AiCallControlMode::AiActive => {
                         // Gap #2: strictly non-blocking try_send so WS lag never stalls SPEAKER_QUEUE.
@@ -459,6 +483,9 @@ async fn outbound_loop(
                         if changed {
                             shared.publish();
                         }
+                        if let Some(tap) = &shared.recording_tap {
+                            tap.push_local_audio(&frame);
+                        }
                         if voip_mic_tx.send(frame).await.is_err() {
                             return;
                         }
@@ -476,6 +503,9 @@ async fn outbound_loop(
                     mic_res = phys_mic_rx.recv() => {
                         match mic_res {
                             Ok(frame) => {
+                                if let Some(tap) = &shared.recording_tap {
+                                    tap.push_local_audio(&frame);
+                                }
                                 if voip_mic_tx.send(frame).await.is_err() {
                                     return;
                                 }
@@ -773,6 +803,7 @@ mod tests {
                 auto_hangup: false,
             }),
             updates_tx,
+            recording_tap: None,
         });
 
         let task = tokio::spawn(elevenlabs_event_loop(

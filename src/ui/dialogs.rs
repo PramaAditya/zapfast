@@ -56,6 +56,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     380.0
                 }
                 Dialog::ConfirmRemoveStickerPack { .. } => 380.0,
+                Dialog::ConfirmDeleteRecording { .. } => 380.0,
                 Dialog::StickerPack => 420.0,
                 Dialog::StickerMaker => 400.0,
                 Dialog::Forward { .. } => {
@@ -115,6 +116,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     message,
                     for_everyone,
                 } => confirm_delete_message(app, ui, &chat, &message, for_everyone),
+                Dialog::ConfirmDeleteRecording { id, chat_id } => {
+                    confirm_delete_recording_dialog(app, ui, &id, &chat_id)
+                }
                 Dialog::ConfirmRemoveStickerPack { name, dir } => {
                     confirm_remove_sticker_pack(app, ui, &name, dir)
                 }
@@ -1559,6 +1563,28 @@ fn confirm_delete_messages(
         &paragraphs,
         &crate::i18n::gettext(locale, "Delete"),
         actions,
+    );
+}
+
+fn confirm_delete_recording_dialog(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: &str,
+    _chat_id: &str,
+) {
+    let locale = app.locale;
+    let heading = crate::i18n::gettext(locale, "Delete recording?");
+    let body = crate::i18n::gettext(
+        locale,
+        "This permanently removes the audio/video recording and any saved transcript files from disk and the archive.",
+    );
+    confirm_destructive(
+        app,
+        ui,
+        &heading,
+        &[&body],
+        &crate::i18n::gettext(locale, "Delete"),
+        vec![Action::DeleteRecording { id: id.to_owned() }],
     );
 }
 

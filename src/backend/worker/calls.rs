@@ -27,6 +27,10 @@ pub(super) struct CallRuntime {
     pub(super) frames: Option<async_channel::Receiver<VideoTick>>,
     /// AI call state/transcript updates when this call is driven by ElevenLabs.
     pub(super) ai_updates: Option<async_channel::Receiver<crate::ai_call::bridge::AiCallUpdate>>,
+    /// Active non-blocking call recorder session for this call, if recording.
+    pub(super) recorder: Option<crate::call_recording::CallRecorderSession>,
+    /// Contact display name captured when recording started (used for Scribe speaker labels).
+    pub(super) recorder_contact_name: Option<String>,
     /// Whether the media-plane watcher was started for this call's handle.
     watching: bool,
     /// The snapshot the UI was last handed, so the periodic check publishes only real changes.
@@ -56,6 +60,8 @@ impl CallRuntime {
             events,
             frames,
             ai_updates: None,
+            recorder: None,
+            recorder_contact_name: None,
             watching: false,
             last,
         }
@@ -73,9 +79,17 @@ impl CallRuntime {
             events,
             frames,
             ai_updates: None,
+            recorder: None,
+            recorder_contact_name: None,
             watching: false,
             last,
         }
+    }
+
+    pub(super) fn recording_snapshot(&self) -> crate::call_recording::RecordingSnapshot {
+        self.recorder
+            .as_ref()
+            .map_or_else(Default::default, crate::call_recording::CallRecorderSession::snapshot)
     }
 
     /// Starts forwarding this call's media events and its media-finished signal, once.
@@ -160,12 +174,17 @@ impl Worker {
     /// The UI keeps rendering the snapshot it was handed; what is released here is the media, so a
     /// finished call holds no child process and no task.
     pub(super) fn emit_call(&mut self, update: CallUpdate) {
-        let update = self.canonical_call(update);
+        let mut update = self.canonical_call(update);
         let finished = !update.phase.is_live();
         // Remembered so the periodic check can tell a real change from a snapshot it already sent.
         if let Some(runtime) = self.call.as_mut()
             && runtime.call.generation() == update.generation
         {
+            update.recording = if finished {
+                crate::call_recording::RecordingSnapshot::default()
+            } else {
+                runtime.recording_snapshot()
+            };
             runtime.last = update.clone();
         }
         if let Some(ai_snap) = self.last_ai_call.as_mut()
@@ -197,8 +216,18 @@ impl Worker {
                 .call
                 .as_ref()
                 .is_some_and(|runtime| runtime.call.generation() == update.generation)
-            && let Some(runtime) = self.call.take()
+            && let Some(mut runtime) = self.call.take()
         {
+            if let Some(session) = runtime.recorder.take() {
+                let contact_name = runtime
+                    .recorder_contact_name
+                    .take()
+                    .unwrap_or_else(|| self.recording_contact_name(runtime.call.chat_id()));
+                self.emit(Event::CallRecordingUpdated(
+                    crate::call_recording::RecordingSnapshot::default(),
+                ));
+                self.finalize_call_recording_async(session, contact_name);
+            }
             self.file_finished_call(&runtime.call, &update);
         }
     }
@@ -865,6 +894,16 @@ impl Worker {
                 }
             }
             VideoTick::Local(image) => {
+                if let Some(runtime) = self.call.as_ref() {
+                    let tap = runtime.call.recording_tap();
+                    if tap.is_active() {
+                        tap.push_local_video(
+                            image.width() as u32,
+                            image.height() as u32,
+                            image.as_raw(),
+                        );
+                    }
+                }
                 self.emit(Event::CallVideo {
                     local: Some(image),
                     remote: None,
@@ -880,14 +919,27 @@ impl Worker {
                 else {
                     return;
                 };
+                let canonical = self.canonical_str(&id);
+                if let Some(runtime) = self.call.as_ref() {
+                    let tap = runtime.call.recording_tap();
+                    if tap.is_active() {
+                        tap.push_group_video(
+                            &canonical,
+                            image.width() as u32,
+                            image.height() as u32,
+                            image.as_raw(),
+                        );
+                    }
+                }
                 self.emit(Event::CallVideo {
                     local: None,
                     remote: Some(image),
-                    from: Some(self.canonical_str(&id)),
+                    from: Some(canonical),
                 });
                 // Their tile turns from their photo to their picture.
                 if first && let Some(runtime) = self.call.as_ref() {
-                    let update = self.canonical_call(runtime.call.update());
+                    let mut update = self.canonical_call(runtime.call.update());
+                    update.recording = runtime.recording_snapshot();
                     self.emit(Event::Call(Box::new(update)));
                 }
             }
@@ -904,6 +956,16 @@ impl Worker {
                     .as_ref()
                     .is_none_or(|runtime| runtime.call.peer_video_visible());
                 if still_sending {
+                    if let Some(runtime) = self.call.as_ref() {
+                        let tap = runtime.call.recording_tap();
+                        if tap.is_active() {
+                            tap.push_remote_video(
+                                image.width() as u32,
+                                image.height() as u32,
+                                image.as_raw(),
+                            );
+                        }
+                    }
                     self.emit(Event::CallVideo {
                         local: None,
                         remote: Some(image),
@@ -911,7 +973,8 @@ impl Worker {
                     });
                 }
                 if first && let Some(runtime) = self.call.as_ref() {
-                    let update = self.canonical_call(runtime.call.update());
+                    let mut update = self.canonical_call(runtime.call.update());
+                    update.recording = runtime.recording_snapshot();
                     self.emit(Event::Call(Box::new(update)));
                 }
             }
@@ -1096,6 +1159,17 @@ impl Worker {
     /// Releases the call on the way out, so quitting leaves no child process or task behind.
     pub(super) async fn shutdown_call(&mut self) {
         if let Some(mut runtime) = self.call.take() {
+            if let Some(session) = runtime.recorder.take() {
+                let contact_name = runtime
+                    .recorder_contact_name
+                    .take()
+                    .unwrap_or_else(|| self.recording_contact_name(runtime.call.chat_id()));
+                let result = tokio::task::spawn_blocking(move || session.stop())
+                    .await
+                    .map_err(|err| format!("Recording finalizer panicked: {err}"))
+                    .and_then(|res| res.map_err(|err| err.to_string()));
+                self.handle_recording_finalized(result, contact_name);
+            }
             let update = runtime.call.hangup(self.client.as_ref()).await;
             let update = self.canonical_call(update);
             // The window lets the call go as it lets any other finished one.
@@ -1167,10 +1241,11 @@ impl Worker {
         }
         // Compared against the snapshot the UI was handed, so a camera that stopped on its own or a
         // mute another device set reaches the screen even though no user pressed anything.
-        let current = self
-            .call
-            .as_ref()
-            .map(|runtime| self.canonical_call(runtime.call.update()));
+        let current = self.call.as_ref().map(|runtime| {
+            let mut update = self.canonical_call(runtime.call.update());
+            update.recording = runtime.recording_snapshot();
+            update
+        });
         let changed = self
             .call
             .as_mut()
@@ -1182,6 +1257,460 @@ impl Worker {
             });
         if let Some(update) = changed {
             self.emit_call(update);
+        }
+    }
+
+    fn recording_contact_name(&self, chat_id: &str) -> String {
+        if chat_id.is_empty() || chat_id == crate::model::CALL_LINK_CHAT {
+            return "Call Link".to_owned();
+        }
+        let canonical = self.canonical_str(chat_id);
+        self.contact_name(&canonical)
+            .or_else(|| {
+                self.archive
+                    .chat(&canonical)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.name)
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| self.chat_name(&canonical, None))
+    }
+
+    pub(super) fn emit_recording_snapshot(&self) {
+        if let Some(runtime) = self.call.as_ref()
+            && runtime.recorder.is_some()
+        {
+            self.emit(Event::CallRecordingUpdated(runtime.recording_snapshot()));
+        }
+    }
+
+    pub(super) fn start_call_recording(&mut self, requested_mode: crate::call_recording::RecordingMode) {
+        let Some(runtime) = self.call.as_ref() else {
+            self.emit(Event::CallRecordingFailed(
+                "No active call to record".to_owned(),
+            ));
+            return;
+        };
+        if !runtime.call.phase().is_live() {
+            self.emit(Event::CallRecordingFailed(
+                "Call is no longer active".to_owned(),
+            ));
+            return;
+        }
+        if runtime.recorder.is_some() {
+            self.emit(Event::CallRecordingUpdated(runtime.recording_snapshot()));
+            return;
+        }
+
+        let is_link = runtime.last.group.as_ref().is_some_and(|g| g.link);
+        let chat_id = if is_link || runtime.call.chat_id().is_empty() {
+            crate::model::CALL_LINK_CHAT.to_owned()
+        } else {
+            self.canonical_str(runtime.call.chat_id())
+        };
+        let contact_name = self.recording_contact_name(&chat_id);
+        let output_dir = self.dirs.contact_recordings_dir(&chat_id, &contact_name);
+
+        let now = jiff::Zoned::now();
+        let started_at = now.timestamp().as_second();
+        let base_stem = now.strftime("%Y-%m-%d_%H-%M-%S").to_string();
+        let mut file_stem = base_stem.clone();
+        let mut suffix_idx = 2u32;
+        while output_dir.join(format!("{file_stem}_voice.ogg")).exists()
+            || output_dir.join(format!("{file_stem}_video.ogg")).exists()
+            || output_dir.join(format!("{file_stem}_video.mp4")).exists()
+        {
+            file_stem = format!("{base_stem}_{suffix_idx}");
+            suffix_idx += 1;
+        }
+
+        self.recording_serial = self.recording_serial.wrapping_add(1);
+        let id = format!(
+            "rec-{started_at}-{}-{:04x}",
+            std::process::id(),
+            self.recording_serial
+        );
+
+        let effective_mode = if runtime.call.is_video() {
+            requested_mode
+        } else {
+            crate::call_recording::RecordingMode::AudioOnly
+        };
+        let call_message_id = (!runtime.call.call_id().is_empty())
+            .then(|| format!("{}{}", crate::model::CALL_ENTRY_PREFIX, runtime.call.call_id()));
+
+        let cfg = crate::call_recording::StartRecordingConfig {
+            id,
+            chat_id,
+            call_message_id,
+            started_at,
+            from_me: runtime.call.from_me(),
+            mode: effective_mode,
+            is_ai_call: runtime.call.is_ai_call(),
+            is_group: runtime.call.is_group(),
+            output_dir,
+            file_stem,
+        };
+        let tap = runtime.call.recording_tap();
+        match crate::call_recording::CallRecorderSession::start(cfg, tap) {
+            Ok(session) => {
+                let snap = session.snapshot();
+                if let Some(runtime) = self.call.as_mut() {
+                    runtime.recorder = Some(session);
+                    runtime.recorder_contact_name = Some(contact_name);
+                    runtime.last.recording = snap;
+                }
+                self.emit(Event::CallRecordingUpdated(snap));
+            }
+            Err(err) => {
+                log::warn!("[CALL REC] could not start recording: {err}");
+                self.emit(Event::CallRecordingFailed(format!(
+                    "Could not start call recording: {err}"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn pause_call_recording(&mut self) {
+        if let Some(runtime) = self.call.as_mut()
+            && let Some(rec) = runtime.recorder.as_ref()
+        {
+            rec.pause();
+            let snap = rec.snapshot();
+            runtime.last.recording = snap;
+            self.emit(Event::CallRecordingUpdated(snap));
+        }
+    }
+
+    pub(super) fn resume_call_recording(&mut self) {
+        if let Some(runtime) = self.call.as_mut()
+            && let Some(rec) = runtime.recorder.as_ref()
+        {
+            rec.resume();
+            let snap = rec.snapshot();
+            runtime.last.recording = snap;
+            self.emit(Event::CallRecordingUpdated(snap));
+        }
+    }
+
+    pub(super) fn stop_call_recording(&mut self) {
+        let Some(runtime) = self.call.as_mut() else {
+            return;
+        };
+        let Some(session) = runtime.recorder.take() else {
+            return;
+        };
+        let contact_name = runtime.recorder_contact_name.take();
+        let chat_id = runtime.call.chat_id().to_owned();
+        runtime.last.recording = crate::call_recording::RecordingSnapshot::default();
+        self.emit(Event::CallRecordingUpdated(
+            crate::call_recording::RecordingSnapshot::default(),
+        ));
+        let contact_name =
+            contact_name.unwrap_or_else(|| self.recording_contact_name(&chat_id));
+        self.finalize_call_recording_async(session, contact_name);
+    }
+
+    fn finalize_call_recording_async(
+        &self,
+        session: crate::call_recording::CallRecorderSession,
+        contact_name: String,
+    ) {
+        let sender = self.wa_sender.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || session.stop())
+                .await
+                .map_err(|err| format!("Recording finalizer panicked: {err}"))
+                .and_then(|res| res.map_err(|err| err.to_string()));
+            let _ = sender.send(RuntimeEvent::CallRecordingFinalized {
+                result,
+                contact_name,
+            });
+        });
+    }
+
+    pub(super) fn handle_recording_finalized(
+        &mut self,
+        result: Result<crate::call_recording::FinishedRecording, String>,
+        contact_name: String,
+    ) {
+        match result {
+            Ok(finished) => {
+                let row = crate::archive::RecordingRow {
+                    id: finished.id,
+                    chat_id: finished.chat_id,
+                    call_message_id: finished.call_message_id,
+                    started_at: finished.started_at,
+                    duration_secs: finished.duration_secs,
+                    from_me: finished.from_me,
+                    has_video: finished.has_video,
+                    is_ai_call: finished.is_ai_call,
+                    is_group: finished.is_group,
+                    audio_path: finished.audio_path.to_string_lossy().into_owned(),
+                    video_path: finished
+                        .video_path
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    transcript_md_path: None,
+                    transcript_json_path: None,
+                    audio_size_bytes: finished.audio_size_bytes,
+                    video_size_bytes: finished.video_size_bytes,
+                    transcript_status: crate::archive::TranscriptStatus::None,
+                    transcript_text: None,
+                    transcript_error: None,
+                };
+                if let Err(err) = self.archive.insert_recording(&row) {
+                    log::warn!("[CALL REC] could not index recording in archive: {err}");
+                    self.emit(Event::CallRecordingFailed(format!(
+                        "Recording saved on disk but failed to index: {err}"
+                    )));
+                    return;
+                }
+                self.emit(Event::CallRecordingSaved(row.clone()));
+                if self.call_recording_settings.auto_transcribe {
+                    match crate::call_recording::credentials::load_transcription_api_key() {
+                        Ok(Some(_)) => {
+                            self.start_transcription(
+                                row.id,
+                                contact_name,
+                                self.call_recording_settings.language.clone(),
+                            );
+                        }
+                        Ok(None) => {
+                            log::info!(
+                                "[CALL REC] auto-transcribe enabled but no transcription API key configured"
+                            );
+                        }
+                        Err(err) => {
+                            log::warn!("[CALL REC] could not read transcription API key: {err}");
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("[CALL REC] finalize failed: {err}");
+                self.emit(Event::CallRecordingFailed(format!(
+                    "Call recording failed: {err}"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn start_transcription(
+        &mut self,
+        id: String,
+        contact_name: String,
+        language: Option<String>,
+    ) {
+        let row = match self.archive.get_recording(&id) {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.emit(Event::CallRecordingFailed(
+                    "Recording no longer exists".to_owned(),
+                ));
+                return;
+            }
+            Err(err) => {
+                self.emit(Event::CallRecordingFailed(format!(
+                    "Could not read recording metadata: {err}"
+                )));
+                return;
+            }
+        };
+
+        let api_key = match crate::call_recording::credentials::load_transcription_api_key() {
+            Ok(Some((key, _))) => key,
+            Ok(None) => {
+                let msg = "ElevenLabs Transcription API key is not set (Settings -> Audio)".to_owned();
+                let _ = self.archive.update_recording_transcript(
+                    &id,
+                    crate::archive::TranscriptStatus::Failed,
+                    row.transcript_md_path.as_deref(),
+                    row.transcript_json_path.as_deref(),
+                    row.transcript_text.as_deref(),
+                    Some(&msg),
+                );
+                if let Ok(Some(updated)) = self.archive.get_recording(&id) {
+                    self.emit(Event::RecordingUpdated(updated));
+                }
+                self.emit(Event::CallRecordingFailed(msg));
+                return;
+            }
+            Err(err) => {
+                let msg = format!("Could not load transcription API key: {err}");
+                self.emit(Event::CallRecordingFailed(msg));
+                return;
+            }
+        };
+
+        if let Err(err) = self.archive.update_recording_transcript(
+            &id,
+            crate::archive::TranscriptStatus::Pending,
+            row.transcript_md_path.as_deref(),
+            row.transcript_json_path.as_deref(),
+            row.transcript_text.as_deref(),
+            None,
+        ) {
+            log::warn!("[CALL REC] could not mark transcript pending: {err}");
+        }
+        if let Ok(Some(updated)) = self.archive.get_recording(&id) {
+            self.emit(Event::RecordingUpdated(updated));
+        }
+
+        let audio_path = PathBuf::from(&row.audio_path);
+        let effective_contact = if contact_name.trim().is_empty() {
+            self.recording_contact_name(&row.chat_id)
+        } else {
+            contact_name
+        };
+        let req = crate::call_recording::transcribe::TranscribeRequest {
+            audio_path: audio_path.clone(),
+            api_key,
+            is_group: row.is_group,
+            is_ai_call: row.is_ai_call,
+            contact_name: effective_contact,
+            language: language.or_else(|| self.call_recording_settings.language.clone()),
+        };
+
+        let stem = audio_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("recording");
+        let clean_stem = stem
+            .strip_suffix("_voice")
+            .or_else(|| stem.strip_suffix("_video"))
+            .unwrap_or(stem);
+        let parent = audio_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.dirs.recordings_dir());
+        let md_path = parent.join(format!("{clean_stem}_transcript.md"));
+        let json_path = parent.join(format!("{clean_stem}_transcript.json"));
+
+        let sender = self.wa_sender.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<(PathBuf, PathBuf, String)> {
+                let transcript = crate::call_recording::transcribe::transcribe_audio(&req)?;
+                crate::call_recording::transcribe::write_transcript_sidecars(
+                    &md_path,
+                    &json_path,
+                    &transcript,
+                )?;
+                Ok((md_path, json_path, transcript.markdown))
+            })
+            .await
+            .map_err(|err| format!("Transcription task panicked: {err}"))
+            .and_then(|res| res.map_err(|err| err.to_string()));
+            let _ = sender.send(RuntimeEvent::RecordingTranscribed { id, result });
+        });
+    }
+
+    pub(super) fn handle_recording_transcribed(
+        &mut self,
+        id: String,
+        result: Result<(PathBuf, PathBuf, String), String>,
+    ) {
+        match result {
+            Ok((md_path, json_path, markdown)) => {
+                let md_str = md_path.to_string_lossy().into_owned();
+                let json_str = json_path.to_string_lossy().into_owned();
+                if let Err(err) = self.archive.update_recording_transcript(
+                    &id,
+                    crate::archive::TranscriptStatus::Done,
+                    Some(&md_str),
+                    Some(&json_str),
+                    Some(&markdown),
+                    None,
+                ) {
+                    log::warn!("[CALL REC] could not store transcript in archive: {err}");
+                }
+                if let Ok(Some(updated)) = self.archive.get_recording(&id) {
+                    self.emit(Event::RecordingUpdated(updated));
+                }
+            }
+            Err(err) => {
+                log::warn!("[CALL REC] transcription failed for {id}: {err}");
+                let _ = self.archive.update_recording_transcript(
+                    &id,
+                    crate::archive::TranscriptStatus::Failed,
+                    None,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                if let Ok(Some(updated)) = self.archive.get_recording(&id) {
+                    self.emit(Event::RecordingUpdated(updated));
+                }
+                self.emit(Event::CallRecordingFailed(format!(
+                    "Transcription failed: {err}"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn load_contact_recordings(&self, chat: ChatId) {
+        let canonical = self.canonical_str(&chat);
+        let recordings = self
+            .archive
+            .list_recordings_for_chat(&canonical)
+            .unwrap_or_default();
+        let call_message_ids = self
+            .archive
+            .list_recorded_call_message_ids(&canonical)
+            .unwrap_or_default();
+        self.emit(Event::ContactRecordings {
+            chat_id: chat,
+            recordings,
+            call_message_ids,
+        });
+    }
+
+    pub(super) fn load_recorded_contacts(&self, include_locked: bool) {
+        let contacts = self
+            .archive
+            .list_recorded_contacts_summary(include_locked)
+            .unwrap_or_default();
+        self.emit(Event::RecordedContacts(contacts));
+    }
+
+    pub(super) fn delete_recording(&mut self, id: String) {
+        match self.archive.delete_recording(&id) {
+            Ok(Some(row)) => {
+                let mut parent_dir: Option<PathBuf> = None;
+                let paths = [
+                    Some(row.audio_path.as_str()),
+                    row.video_path.as_deref(),
+                    row.transcript_md_path.as_deref(),
+                    row.transcript_json_path.as_deref(),
+                ];
+                for path in paths.into_iter().flatten() {
+                    let p = Path::new(path);
+                    if parent_dir.is_none() {
+                        parent_dir = p.parent().map(Path::to_path_buf);
+                    }
+                    if let Err(err) = std::fs::remove_file(p)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        log::warn!("[CALL REC] could not delete {}: {err}", p.display());
+                    }
+                }
+                if let Some(dir) = parent_dir
+                    && dir.starts_with(self.dirs.recordings_dir())
+                {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                self.emit(Event::RecordingDeleted {
+                    id: row.id,
+                    chat_id: row.chat_id,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!("[CALL REC] could not delete recording {id}: {err}");
+                self.emit(Event::CallRecordingFailed(format!(
+                    "Could not delete recording: {err}"
+                )));
+            }
         }
     }
 }
@@ -1301,6 +1830,9 @@ impl Worker {
                 }
             };
         for id in twins {
+            let _ = self
+                .archive
+                .repoint_recording_call_message(&message.chat, &id, &message.id);
             match self.archive.delete_message(&message.chat, &id) {
                 Ok(_) => self.emit(Event::MessageDeleted {
                     chat: message.chat.clone(),
@@ -2152,5 +2684,92 @@ mod tests {
             })
         ));
         assert!(missed_call_stub(StubType::GROUP_CREATE).is_none());
+    }
+
+    #[test]
+    fn worker_recording_finalize_transcribe_list_and_delete_roundtrip() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let chat = "15551112222@s.whatsapp.net";
+        worker.archive.ensure_chat(chat, "Alice").unwrap();
+
+        let rec_dir = worker.dirs.contact_recordings_dir(chat, "Alice");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let audio_path = rec_dir.join("2026-12-08_10-00-00_voice.ogg");
+        let md_path = rec_dir.join("2026-12-08_10-00-00_transcript.md");
+        let json_path = rec_dir.join("2026-12-08_10-00-00_transcript.json");
+        std::fs::write(&audio_path, b"OggS-test").unwrap();
+        std::fs::write(&md_path, b"[00:00] You: Hello\n").unwrap();
+        std::fs::write(&json_path, b"{}").unwrap();
+
+        let finished = crate::call_recording::FinishedRecording {
+            id: "rec-test-1".to_owned(),
+            chat_id: chat.to_owned(),
+            call_message_id: Some("call:abc".to_owned()),
+            started_at: 1_700_000_000,
+            duration_secs: 45,
+            from_me: true,
+            has_video: false,
+            is_ai_call: false,
+            is_group: false,
+            audio_path: audio_path.clone(),
+            video_path: None,
+            audio_size_bytes: 9,
+            video_size_bytes: 0,
+        };
+        worker.handle_recording_finalized(Ok(finished), "Alice".to_owned());
+        let saved = events.try_iter().find_map(|e| match e {
+            Event::CallRecordingSaved(row) => Some(row),
+            _ => None,
+        });
+        assert_eq!(saved.as_ref().map(|r| r.id.as_str()), Some("rec-test-1"));
+
+        worker.handle_recording_transcribed(
+            "rec-test-1".to_owned(),
+            Ok((md_path.clone(), json_path.clone(), "[00:00] You: Hello".to_owned())),
+        );
+        let updated = events.try_iter().find_map(|e| match e {
+            Event::RecordingUpdated(row) => Some(row),
+            _ => None,
+        });
+        assert_eq!(
+            updated.as_ref().map(|r| r.transcript_status),
+            Some(crate::archive::TranscriptStatus::Done)
+        );
+
+        worker.load_contact_recordings(chat.to_owned());
+        let (recs, msg_ids) = events
+            .try_iter()
+            .find_map(|e| match e {
+                Event::ContactRecordings {
+                    recordings,
+                    call_message_ids,
+                    ..
+                } => Some((recordings, call_message_ids)),
+                _ => None,
+            })
+            .expect("contact recordings event");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(msg_ids.get("call:abc").map(String::as_str), Some("rec-test-1"));
+
+        worker.load_recorded_contacts(false);
+        let contacts = events
+            .try_iter()
+            .find_map(|e| match e {
+                Event::RecordedContacts(list) => Some(list),
+                _ => None,
+            })
+            .expect("recorded contacts event");
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].chat_id, chat);
+
+        worker.delete_recording("rec-test-1".to_owned());
+        let deleted = events.try_iter().find_map(|e| match e {
+            Event::RecordingDeleted { id, chat_id } => Some((id, chat_id)),
+            _ => None,
+        });
+        assert_eq!(deleted, Some(("rec-test-1".to_owned(), chat.to_owned())));
+        assert!(!audio_path.exists());
+        assert!(!md_path.exists());
+        assert!(!json_path.exists());
     }
 }

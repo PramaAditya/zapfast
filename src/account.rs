@@ -152,6 +152,13 @@ pub struct Account {
     pub calls_search: String,
     /// What the new-call list's search field holds.
     pub new_call_search: String,
+    /// Saved call recordings per chat, newest first.
+    pub contact_recordings: HashMap<ChatId, Vec<crate::archive::RecordingRow>>,
+    /// Maps `call_message_id -> recording_id` per chat for timeline badges.
+    pub recorded_call_messages: HashMap<ChatId, HashMap<String, String>>,
+    /// Summary of contacts that have saved call recordings (for Calls -> Recorded).
+    pub recorded_contacts: Vec<crate::archive::RecordedContactSummary>,
+    pub recorded_contacts_loaded: bool,
 }
 
 impl Account {
@@ -263,6 +270,10 @@ impl Account {
             new_call: false,
             calls_search: String::new(),
             new_call_search: String::new(),
+            contact_recordings: HashMap::new(),
+            recorded_call_messages: HashMap::new(),
+            recorded_contacts: Vec::new(),
+            recorded_contacts_loaded: false,
         }
     }
 

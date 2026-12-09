@@ -152,6 +152,11 @@ fn contents(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
             overview(app, ui, &chat, overlay);
         }
         InfoView::Permissions => permissions_view(app, ui, &chat),
+        InfoView::Recordings if !app.info_media_allowed() => {
+            app.actions.push(Action::ShowInfo(InfoView::Overview));
+            overview(app, ui, &chat, overlay);
+        }
+        InfoView::Recordings => recordings_view(app, ui, &chat, overlay),
     }
 }
 
@@ -756,6 +761,8 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
     if app.info_media_allowed() {
         ui.add_space(8.0);
         media_row(app, ui, id, overlay);
+        ui.add_space(4.0);
+        recordings_row(app, ui, id);
     }
     // Our own details, under either of our ids, share no groups with us.
     if !shown.group && !shown.channel && !app.our_ids().contains(&id) {
@@ -2375,6 +2382,493 @@ fn group_name_field(app: &App, ui: &mut egui::Ui, draft: &mut String) -> Option<
 /// The group name editor's text field.
 pub fn group_name_field_id() -> egui::Id {
     egui::Id::new("group-name-field")
+}
+
+fn recordings_row(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+    let palette = app.palette;
+    let count = app.contact_recordings.get(chat).map_or(0, Vec::len);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, rect, 6.0);
+    let title = crate::i18n::gettext(app.locale, "Call recordings");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &title));
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect.expand2(vec2(6.0, 0.0)), 6.0, palette.surface_hover);
+        }
+        ui.painter().text(
+            pos2(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &title,
+            theme::regular(13.5),
+            palette.secondary,
+        );
+        let chevron = Rect::from_center_size(
+            pos2(rect.right() - 15.0, rect.center().y),
+            Vec2::splat(18.0),
+        );
+        theme::paint_icon(ui, Icon::ChevronRight, chevron, 18.0, palette.dim);
+        ui.painter().text(
+            pos2(chevron.left() - 2.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            theme::regular(13.0),
+            palette.dim,
+        );
+    }
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        app.actions.push(Action::ShowInfo(InfoView::Recordings));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordingTypeFilter {
+    All,
+    Audio,
+    Video,
+}
+
+fn recordings_view(app: &mut App, ui: &mut egui::Ui, chat: &str, _overlay: bool) {
+    let palette = app.palette;
+    let back = crate::i18n::gettext(app.locale, "Back");
+    let title = crate::i18n::gettext(app.locale, "Call recordings");
+    let focus_back = app.info_focus == Some(InfoFocus::Back);
+    if focus_back {
+        app.info_focus = None;
+    }
+    header(
+        app,
+        ui,
+        Icon::ChevronLeft,
+        &back,
+        &title,
+        Action::ShowInfo(InfoView::Overview),
+        focus_back,
+    );
+    let contact_name = app
+        .chat(chat)
+        .map(|c| app.chat_title(c))
+        .unwrap_or_else(|| chat.to_string());
+    let recordings = app
+        .contact_recordings
+        .get(chat)
+        .cloned()
+        .unwrap_or_default();
+    let contact_folder = recordings
+        .first()
+        .and_then(|r| std::path::Path::new(&r.audio_path).parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| app.account().dirs.contact_recordings_dir(chat, &contact_name));
+    let total_secs: u64 = recordings.iter().map(|r| r.duration_secs).sum();
+    let total_bytes: u64 = recordings
+        .iter()
+        .map(|r| r.audio_size_bytes.saturating_add(r.video_size_bytes))
+        .sum();
+    let has_any_video = recordings
+        .iter()
+        .any(|r| r.has_video || r.video_path.is_some());
+    let filter_id = egui::Id::new(("recordings-filter", chat));
+    let mut filter = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<RecordingTypeFilter>(filter_id))
+        .unwrap_or(RecordingTypeFilter::All);
+    if !has_any_video {
+        filter = RecordingTypeFilter::All;
+    }
+    Frame::new()
+        .inner_margin(Margin::symmetric(MARGIN as i8, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let summary = format!(
+                    "{} · {} {} · {}",
+                    recordings.len(),
+                    format_mm_ss(total_secs),
+                    crate::i18n::gettext(app.locale, "total"),
+                    format_mb(total_bytes),
+                );
+                ui.label(egui::RichText::new(summary).font(theme::regular(12.0)).color(palette.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let open_label = crate::i18n::gettext(app.locale, "Open folder");
+                    if theme::soft_button(ui, &palette, Some(Icon::ExternalLink), &open_label, false)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.actions.push(Action::RevealRecording(contact_folder));
+                    }
+                });
+            });
+            if has_any_video {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let audio_count = recordings
+                        .iter()
+                        .filter(|r| !r.has_video && r.video_path.is_none())
+                        .count();
+                    let video_count = recordings
+                        .iter()
+                        .filter(|r| r.has_video || r.video_path.is_some())
+                        .count();
+                    for (choice, label, count) in [
+                        (RecordingTypeFilter::All, crate::i18n::gettext(app.locale, "All"), recordings.len()),
+                        (RecordingTypeFilter::Audio, crate::i18n::gettext(app.locale, "Audio"), audio_count),
+                        (RecordingTypeFilter::Video, crate::i18n::gettext(app.locale, "Video"), video_count),
+                    ] {
+                        if widgets::filter_chip(ui, &palette, &label, count, choice == filter)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            filter = choice;
+                            ui.ctx().data_mut(|d| d.insert_temp(filter_id, choice));
+                        }
+                    }
+                });
+            }
+        });
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1.0, palette.outline),
+    );
+    let filtered: Vec<&crate::archive::RecordingRow> = recordings
+        .iter()
+        .filter(|r| match filter {
+            RecordingTypeFilter::All => true,
+            RecordingTypeFilter::Audio => !r.has_video && r.video_path.is_none(),
+            RecordingTypeFilter::Video => r.has_video || r.video_path.is_some(),
+        })
+        .collect();
+    if filtered.is_empty() {
+        Frame::new()
+            .inner_margin(Margin::symmetric(MARGIN as i8, 24))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::gettext(
+                            app.locale,
+                            "No call recordings yet. Press Record during any call with this contact to save audio or video.",
+                        ))
+                        .font(theme::regular(13.0))
+                        .color(palette.dim),
+                    );
+                });
+            });
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(MARGIN as i8, 10))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for row in filtered {
+                        recording_card(app, ui, chat, &contact_name, row);
+                    }
+                });
+        });
+}
+
+fn recording_card(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    chat: &str,
+    contact_name: &str,
+    row: &crate::archive::RecordingRow,
+) {
+    let palette = app.palette;
+    let rec_key = format!("rec:{}", row.id);
+    let status = app.player.status(&rec_key);
+    let is_playing = status.state == crate::audio::State::Playing;
+    let is_paused = status.state == crate::audio::State::Paused;
+    let is_loading = status.state == crate::audio::State::Loading;
+    let total_bytes = row.audio_size_bytes.saturating_add(row.video_size_bytes);
+
+    Frame::new()
+        .fill(palette.surface)
+        .stroke(Stroke::new(1.0, palette.outline))
+        .corner_radius(8.0)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let play_icon = if is_playing {
+                    Icon::Pause
+                } else if is_loading {
+                    Icon::Refresh
+                } else {
+                    Icon::Play
+                };
+                let play_tip = if is_playing {
+                    crate::i18n::gettext(app.locale, "Pause")
+                } else {
+                    crate::i18n::gettext(app.locale, "Play")
+                };
+                if theme::circle_button(
+                    ui,
+                    play_icon,
+                    28.0,
+                    palette.accent.gamma_multiply(0.14),
+                    palette.accent.gamma_multiply(0.24),
+                    palette.accent,
+                    &play_tip,
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+                {
+                    app.actions.push(Action::PlayVoice {
+                        message: rec_key.clone(),
+                        path: std::path::PathBuf::from(&row.audio_path),
+                    });
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let kind_label = if row.has_video || row.video_path.is_some() {
+                            crate::i18n::gettext(app.locale, "Video")
+                        } else if row.is_ai_call {
+                            crate::i18n::gettext(app.locale, "AI Call")
+                        } else if row.is_group {
+                            crate::i18n::gettext(app.locale, "Group")
+                        } else {
+                            crate::i18n::gettext(app.locale, "Voice")
+                        };
+                        let dir_label = if row.from_me {
+                            crate::i18n::gettext(app.locale, "Outgoing")
+                        } else {
+                            crate::i18n::gettext(app.locale, "Incoming")
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{kind_label} · {dir_label}"))
+                                .font(theme::medium(12.5))
+                                .color(palette.text),
+                        );
+                        if let Some(vp) = row.video_path.as_deref() {
+                            let watch_label = crate::i18n::gettext(app.locale, "Watch video");
+                            if theme::soft_button(ui, &palette, Some(Icon::Video), &watch_label, false)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                app.actions.push(Action::ExpandVideo {
+                                    message: format!("rec-video:{}", row.id),
+                                    path: std::path::PathBuf::from(vp),
+                                });
+                            }
+                        }
+                    });
+                    let date_str = crate::util::chat_stamp(app.locale, row.started_at);
+                    let meta = format!(
+                        "{date_str} · {} · {}",
+                        format_mm_ss(row.duration_secs),
+                        format_mb(total_bytes),
+                    );
+                    ui.label(egui::RichText::new(meta).font(theme::regular(11.5)).color(palette.dim));
+                });
+            });
+
+            if is_playing || is_paused {
+                ui.add_space(6.0);
+                let dur = status.total.as_secs_f32().max(0.001);
+                let pos = status.position.as_secs_f32().clamp(0.0, dur);
+                let frac = (pos / dur).clamp(0.0, 1.0);
+                ui.horizontal(|ui| {
+                    let bar_w = (ui.available_width() - 80.0).max(60.0);
+                    let (bar_rect, bar_resp) =
+                        ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::click());
+                    let track = bar_rect.shrink2(vec2(0.0, 4.0));
+                    ui.painter().rect_filled(track, 2.0, palette.outline);
+                    let fill = Rect::from_min_max(
+                        track.min,
+                        pos2(track.left() + track.width() * frac, track.bottom()),
+                    );
+                    ui.painter().rect_filled(fill, 2.0, palette.accent);
+                    let bar_resp = bar_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if bar_resp.clicked()
+                        && let Some(pointer) = bar_resp.interact_pointer_pos()
+                    {
+                        let seek_frac =
+                            ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                        app.actions.push(Action::SeekVoice {
+                            message: rec_key.clone(),
+                            path: std::path::PathBuf::from(&row.audio_path),
+                            fraction: seek_frac,
+                        });
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} / {}",
+                            format_mm_ss(pos as u64),
+                            format_mm_ss(dur as u64),
+                        ))
+                        .font(theme::regular(11.0))
+                        .color(palette.dim),
+                    );
+                });
+            }
+
+            ui.add_space(6.0);
+            match row.transcript_status {
+                crate::archive::TranscriptStatus::Pending => {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::gettext(app.locale, "Transcribing…"))
+                            .font(theme::regular(12.0))
+                            .color(palette.dim),
+                    );
+                }
+                crate::archive::TranscriptStatus::Done => {
+                    let exp_id = egui::Id::new(("rec-transcript-expanded", &row.id));
+                    let mut expanded = ui
+                        .ctx()
+                        .data_mut(|d| d.get_temp::<bool>(exp_id))
+                        .unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        let toggle_label = if expanded {
+                            crate::i18n::gettext(app.locale, "Hide transcript")
+                        } else {
+                            crate::i18n::gettext(app.locale, "Transcript")
+                        };
+                        if theme::soft_button(ui, &palette, Some(Icon::FileText), &toggle_label, expanded)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            expanded = !expanded;
+                            ui.ctx().data_mut(|d| d.insert_temp(exp_id, expanded));
+                        }
+                        if let Some(text) = row.transcript_text.as_deref()
+                            && !text.is_empty()
+                        {
+                            let copy_tr = crate::i18n::gettext(app.locale, "Copy transcript");
+                            if theme::soft_button(ui, &palette, Some(Icon::Copy), &copy_tr, false)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                app.actions
+                                    .push(Action::CopyRecordingTranscript(text.to_string()));
+                            }
+                        }
+                    });
+                    if expanded && let Some(text) = row.transcript_text.as_deref() {
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(palette.panel)
+                            .corner_radius(6.0)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("rec-tr-scroll", &row.id))
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
+                                        theme::selectable_text(
+                                            ui,
+                                            text,
+                                            theme::regular(12.0),
+                                            palette.text,
+                                        );
+                                    });
+                            });
+                    }
+                }
+                crate::archive::TranscriptStatus::Failed => {
+                    ui.horizontal_wrapped(|ui| {
+                        let err = row
+                            .transcript_error
+                            .as_deref()
+                            .unwrap_or("Transcription failed");
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(theme::regular(11.5))
+                                .color(palette.danger),
+                        );
+                        let retry_label = crate::i18n::gettext(app.locale, "Retry");
+                        if theme::soft_button(ui, &palette, Some(Icon::Refresh), &retry_label, false)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            app.actions.push(Action::TranscribeRecording {
+                                id: row.id.clone(),
+                                contact_name: contact_name.to_string(),
+                                language: None,
+                            });
+                        }
+                    });
+                }
+                crate::archive::TranscriptStatus::None => {
+                    let tr_label = crate::i18n::gettext(app.locale, "Transcribe");
+                    if theme::soft_button(ui, &palette, Some(Icon::FileText), &tr_label, false)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.actions.push(Action::TranscribeRecording {
+                            id: row.id.clone(),
+                            contact_name: contact_name.to_string(),
+                            language: None,
+                        });
+                    }
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(vp) = row.video_path.as_deref() {
+                    let copy_mp4 = crate::i18n::gettext(app.locale, "Copy .mp4");
+                    if theme::soft_button(ui, &palette, Some(Icon::Copy), &copy_mp4, false)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.actions
+                            .push(Action::CopyRecordingPath(std::path::PathBuf::from(vp)));
+                    }
+                    let copy_ogg = crate::i18n::gettext(app.locale, "Copy .ogg");
+                    if theme::soft_button(ui, &palette, Some(Icon::Copy), &copy_ogg, false)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.actions.push(Action::CopyRecordingPath(
+                            std::path::PathBuf::from(&row.audio_path),
+                        ));
+                    }
+                } else {
+                    let copy_path = crate::i18n::gettext(app.locale, "Copy path");
+                    if theme::soft_button(ui, &palette, Some(Icon::Copy), &copy_path, false)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.actions.push(Action::CopyRecordingPath(
+                            std::path::PathBuf::from(&row.audio_path),
+                        ));
+                    }
+                }
+                let reveal = crate::i18n::gettext(app.locale, "Reveal");
+                if theme::soft_button(ui, &palette, Some(Icon::ExternalLink), &reveal, false)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    let target = row.video_path.as_deref().unwrap_or(&row.audio_path);
+                    app.actions
+                        .push(Action::RevealRecording(std::path::PathBuf::from(target)));
+                }
+                let delete = crate::i18n::gettext(app.locale, "Delete");
+                if theme::soft_button(ui, &palette, Some(Icon::Trash), &delete, false)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::ConfirmDeleteRecording {
+                        id: row.id.clone(),
+                        chat_id: chat.to_string(),
+                    }));
+                }
+            });
+        });
+}
+
+fn format_mm_ss(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn format_mb(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    format!("{mb:.1} MB")
 }
 
 #[cfg(test)]

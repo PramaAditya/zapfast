@@ -588,6 +588,18 @@ impl McpState {
                     None => Ok("No messages found for contact.".to_owned()),
                 }
             }
+            "list_call_recordings" => {
+                let chat_jid = arg_str(args, "chat_jid");
+                let has_video = args.get("has_video").and_then(|v| v.as_bool());
+                let include_transcript = arg_bool(args, "include_transcript", true);
+                let limit = arg_usize(args, "limit", 20).min(100);
+
+                let arch = self.open_selected_archive(account)?;
+                let recordings = arch
+                    .mcp_list_call_recordings(chat_jid, has_video, include_transcript, limit)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_string_pretty(&recordings).map_err(|e| e.to_string())
+            }
             "list_messages" => {
                 let after = match arg_str(args, "after") {
                     Some(s) => Some(parse_iso_to_unix(s)?),
@@ -900,7 +912,7 @@ impl McpState {
 }
 
 fn tools_schema() -> Value {
-    json!({
+    let mut schema = json!({
         "tools": [
             {
                 "name": "list_accounts",
@@ -1231,7 +1243,24 @@ fn tools_schema() -> Value {
                 }
             }
         ]
-    })
+    });
+    if let Some(tools) = schema.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.push(json!({
+            "name": "list_call_recordings",
+            "description": "List recorded WhatsApp voice, video, and AI calls per contact or globally, returning absolute video_path (.mp4), audio_path (.ogg), and ElevenLabs Scribe v3 transcript paths and text so callers can pass video_path directly to read_video or inspect .ogg / transcripts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Optional account selector" },
+                    "chat_jid": { "type": "string", "description": "Optional JID, phone number, or contact name filter" },
+                    "has_video": { "type": "boolean", "description": "Optional filter for video calls (true) or audio-only calls (false)" },
+                    "include_transcript": { "type": "boolean", "default": true, "description": "Include transcript_text in results (default true)" },
+                    "limit": { "type": "integer", "default": 20, "maximum": 100, "description": "Maximum number of recordings to return (default 20, max 100)" }
+                }
+            }
+        }));
+    }
+    schema
 }
 
 fn handle_rpc_request(state: &mut McpState, req: &Value) -> Option<Value> {
@@ -1404,5 +1433,6 @@ mod tests {
         assert!(names.contains(&"start_ai_call"));
         assert!(names.contains(&"get_ai_call_status"));
         assert!(names.contains(&"control_ai_call"));
+        assert!(names.contains(&"list_call_recordings"));
     }
 }

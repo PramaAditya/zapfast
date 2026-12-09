@@ -229,16 +229,19 @@ pub enum CallFilter {
     All,
     /// Calls to us that nobody took, group calls included.
     Missed,
+    /// Contacts that have saved local call recordings.
+    Recorded,
 }
 
 impl CallFilter {
-    pub const EVERY: [Self; 2] = [Self::All, Self::Missed];
+    pub const EVERY: [Self; 3] = [Self::All, Self::Missed, Self::Recorded];
 
     pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         use crate::i18n::gettext;
         match self {
             Self::All => gettext(locale, "All"),
             Self::Missed => gettext(locale, "Missed"),
+            Self::Recorded => gettext(locale, "Recorded"),
         }
     }
 
@@ -247,6 +250,7 @@ impl CallFilter {
         match self {
             Self::All => None,
             Self::Missed => Some("missed".to_owned()),
+            Self::Recorded => Some("recorded".to_owned()),
         }
     }
 
@@ -255,6 +259,7 @@ impl CallFilter {
     pub fn parse(key: Option<&str>) -> Self {
         match key {
             Some("missed") => Self::Missed,
+            Some("recorded") => Self::Recorded,
             _ => Self::All,
         }
     }
@@ -2462,6 +2467,8 @@ pub enum InfoView {
     Media(MediaTab),
     /// A group's permissions, for its admins.
     Permissions,
+    /// Saved local call recordings for this chat.
+    Recordings,
 }
 
 /// The info panel beside the conversation. It can show a member of the open
@@ -2567,6 +2574,11 @@ pub enum Dialog {
     },
     /// Pre-call confirmation & context editor for an ElevenLabs AI voice call.
     StartAiCall(ChatId),
+    /// Confirms deleting a saved call recording and its disk files.
+    ConfirmDeleteRecording {
+        id: String,
+        chat_id: ChatId,
+    },
 }
 
 /// One recipient's receipts for one of our group messages.
@@ -2787,6 +2799,38 @@ pub enum Action {
     /// Takes the call surface full screen, or leaves full screen again. The window moves; the call
     /// does not.
     ToggleCallFullscreen,
+    /// Starts recording the active call (audio-only or audio+video).
+    StartCallRecording(crate::call_recording::RecordingMode),
+    /// Pauses the active call recording without closing the clip.
+    PauseCallRecording,
+    /// Resumes a paused call recording seamlessly.
+    ResumeCallRecording,
+    /// Stops and saves the current call recording clip while keeping the call live.
+    StopCallRecording,
+    /// Opens the chat and its Contact Info panel directly on Call recordings.
+    OpenContactRecordings(ChatId),
+    /// Refreshes saved call recordings for a contact chat.
+    LoadContactRecordings(ChatId),
+    /// Refreshes the list of contacts that have saved call recordings.
+    LoadRecordedContacts,
+    /// Triggers ElevenLabs Scribe v3 transcription for a saved recording.
+    TranscribeRecording {
+        id: String,
+        contact_name: String,
+        language: Option<String>,
+    },
+    /// Permanently deletes a saved call recording from the archive and disk.
+    DeleteRecording {
+        id: String,
+    },
+    /// Reveals a recording file in the OS file manager (or opens its folder).
+    RevealRecording(PathBuf),
+    /// Copies a recording's absolute file path to the clipboard.
+    CopyRecordingPath(PathBuf),
+    /// Copies a recording's speaker-labeled transcript text to the clipboard.
+    CopyRecordingTranscript(String),
+    /// Persists updated call-recording preferences and syncs them to all backends.
+    SetCallRecordingSettings(crate::settings::CallRecordingSettings),
     /// Creates and opens a chat for a contact without one.
     StartChat {
         id: ChatId,

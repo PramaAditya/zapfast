@@ -555,6 +555,32 @@ pub enum Command {
     RefreshCallDevices,
     /// Reads the account's call entries for the Calls page.
     LoadCallLog,
+    /// Starts recording the active call in the requested mode.
+    StartCallRecording(crate::call_recording::RecordingMode),
+    /// Pauses the active call recording.
+    PauseCallRecording,
+    /// Resumes a paused call recording.
+    ResumeCallRecording,
+    /// Stops the active call recording and finalizes its archive row.
+    StopCallRecording,
+    /// Loads saved call recordings for a contact chat.
+    LoadContactRecordings(ChatId),
+    /// Loads contacts that have saved call recordings.
+    LoadRecordedContacts {
+        include_locked: bool,
+    },
+    /// Transcribes a saved call recording.
+    TranscribeRecording {
+        id: String,
+        contact_name: String,
+        language: Option<String>,
+    },
+    /// Deletes a saved call recording by ID.
+    DeleteRecording {
+        id: String,
+    },
+    /// Updates persisted call-recording settings on the backend.
+    SetCallRecordingSettings(crate::settings::CallRecordingSettings),
     /// Sends a played receipt for a voice message.
     MarkPlayed {
         chat: ChatId,
@@ -1630,6 +1656,27 @@ pub enum Event {
     TimerSaving {
         chat: ChatId,
         saving: bool,
+    },
+    /// Live state update for an active call recording.
+    CallRecordingUpdated(crate::call_recording::RecordingSnapshot),
+    /// A completed call recording was saved to the archive.
+    CallRecordingSaved(crate::archive::RecordingRow),
+    /// Call recording failed with a human-readable error.
+    CallRecordingFailed(String),
+    /// Saved call recordings for a contact chat.
+    ContactRecordings {
+        chat_id: ChatId,
+        recordings: Vec<crate::archive::RecordingRow>,
+        call_message_ids: std::collections::HashMap<String, String>,
+    },
+    /// Contacts that have saved call recordings.
+    RecordedContacts(Vec<crate::archive::RecordedContactSummary>),
+    /// A saved call recording row was updated (e.g. after transcription).
+    RecordingUpdated(crate::archive::RecordingRow),
+    /// A saved call recording was deleted.
+    RecordingDeleted {
+        id: String,
+        chat_id: ChatId,
     },
 }
 

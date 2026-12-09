@@ -13,6 +13,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, TextureOpt
 
 use crate::app::{App, CallPerson};
 use crate::calls::{CallOutcome, CallPhase, CallUpdate, PeerAudio, SilenceReason};
+use crate::call_recording::{RecordingMode, RecordingState};
 use crate::i18n::{Locale, gettext};
 use crate::model::Action;
 use crate::theme::{self, Icon, Palette};
@@ -128,6 +129,35 @@ pub fn strip(app: &mut App, ui: &mut egui::Ui) {
                     theme::text(ui, badge, theme::bold(12.5), palette.on_accent);
                 }
                 theme::text(ui, status, theme::medium(13.0), palette.on_accent);
+                match call.recording.state {
+                    RecordingState::Recording => {
+                        let label = format!(
+                            "● REC {}",
+                            format_recording_duration(call.recording.elapsed_secs)
+                        );
+                        Frame::new()
+                            .fill(Color32::from_rgb(220, 38, 38))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                theme::text(ui, label, theme::bold(11.5), Color32::WHITE);
+                            });
+                    }
+                    RecordingState::Paused => {
+                        let label = format!(
+                            "PAUSED {}",
+                            format_recording_duration(call.recording.elapsed_secs)
+                        );
+                        Frame::new()
+                            .fill(Color32::from_rgb(217, 119, 6))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                theme::text(ui, label, theme::bold(11.5), Color32::WHITE);
+                            });
+                    }
+                    RecordingState::Idle => {}
+                }
                 if !call.phase.is_live() {
                     return;
                 }
@@ -324,6 +354,9 @@ fn corner_buttons(
                 {
                     app.actions.push(Action::LeaveCallSurface);
                 }
+            }
+            if call.phase.is_live() && call.recording.state != RecordingState::Idle {
+                recording_pill(ui, app, call);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (icon, tip) = if app.call_fullscreen {
@@ -526,7 +559,9 @@ fn controls(
     // offers it.
     let camera = call.group.is_none() || call.video;
     let split_width = CONTROL + 2.0 + AUDIO_CARET_WIDTH;
-    let other_buttons = if camera { 2.0 } else { 1.0 };
+    let can_record = call.phase.is_live()
+        && !matches!(call.phase, CallPhase::Incoming | CallPhase::Placing);
+    let other_buttons = (if camera { 2.0 } else { 1.0 }) + if can_record { 1.0 } else { 0.0 };
     let width = split_width + other_buttons * CONTROL + other_buttons * CONTROL_GAP;
 
     ui.spacing_mut().item_spacing.x = CONTROL_GAP;
@@ -647,6 +682,9 @@ fn controls(
         app.actions.push(Action::SetCallCamera(!call.camera_on));
     }
 
+    if can_record {
+        record_control_button(ui, app, call, palette);
+    }
     let tip = gettext(locale, "Hang up");
     if control(
         ui,
@@ -1766,6 +1804,205 @@ fn call_texture(
     }
 }
 
+/// Renders the live call top recording status pill with inline Pause/Resume and Stop buttons.
+fn recording_pill(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate) {
+    let locale = app.locale;
+    let rec = &call.recording;
+    let is_paused = rec.state == RecordingState::Paused;
+    let bg = if is_paused {
+        Color32::from_rgba_unmultiplied(180, 120, 20, 230)
+    } else {
+        Color32::from_rgba_unmultiplied(185, 28, 28, 230)
+    };
+    let duration = format_recording_duration(rec.elapsed_secs);
+    let label = if is_paused {
+        format!("PAUSED {duration}")
+    } else {
+        format!("● REC {duration}")
+    };
+    let mode_label = match rec.mode {
+        RecordingMode::AudioVideo => gettext(locale, "Audio + Video").into_owned(),
+        RecordingMode::AudioOnly => gettext(locale, "Audio only").into_owned(),
+    };
+    let tip = format!("{mode_label} • {}", format_recording_bytes(rec.approx_bytes));
+
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let status_resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&label)
+                            .font(theme::semibold(12.0))
+                            .color(Color32::WHITE),
+                    )
+                    .sense(egui::Sense::hover()),
+                );
+                status_resp.on_hover_text(&tip);
+
+                let toggle_label = if is_paused {
+                    gettext(locale, "Resume").into_owned()
+                } else {
+                    gettext(locale, "Pause").into_owned()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(&toggle_label)
+                                .font(theme::semibold(11.5))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_white_alpha(32))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    app.actions.push(if is_paused {
+                        Action::ResumeCallRecording
+                    } else {
+                        Action::PauseCallRecording
+                    });
+                }
+
+                let stop_label = gettext(locale, "Stop").into_owned();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(&stop_label)
+                                .font(theme::semibold(11.5))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_white_alpha(32))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    app.actions.push(Action::StopCallRecording);
+                }
+            });
+        });
+}
+
+/// Circular Record / Pause / Resume button in the bottom call control bar.
+fn record_control_button(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    call: &CallUpdate,
+    palette: &Palette,
+) {
+    let locale = app.locale;
+    let mode_id = egui::Id::new("zapfast-call-rec-mode");
+    let selected_mode = if call.video {
+        ui.ctx()
+            .data_mut(|d| d.get_temp::<RecordingMode>(mode_id))
+            .unwrap_or(RecordingMode::AudioVideo)
+    } else {
+        RecordingMode::AudioOnly
+    };
+
+    let (fill, tip) = match call.recording.state {
+        RecordingState::Idle => {
+            let mode_text = match selected_mode {
+                RecordingMode::AudioVideo => gettext(locale, "Audio + Video").into_owned(),
+                RecordingMode::AudioOnly => gettext(locale, "Audio only").into_owned(),
+            };
+            let tip = if call.video {
+                format!("Record call ({mode_text}) — right-click to switch mode")
+            } else {
+                format!("Record call ({mode_text})")
+            };
+            (palette.surface_active, tip)
+        }
+        RecordingState::Recording => (
+            palette.danger,
+            format!(
+                "Recording {} — click to pause",
+                format_recording_duration(call.recording.elapsed_secs)
+            ),
+        ),
+        RecordingState::Paused => (
+            Color32::from_rgb(217, 119, 6),
+            format!(
+                "Recording paused ({}) — click to resume",
+                format_recording_duration(call.recording.elapsed_secs)
+            ),
+        ),
+    };
+
+    let (rect, response) = ui.allocate_exact_size(vec2(CONTROL, CONTROL), egui::Sense::click());
+    let fill = if response.hovered() {
+        match call.recording.state {
+            RecordingState::Idle => palette.surface_hover,
+            _ => fill,
+        }
+    } else {
+        fill
+    };
+    ui.painter()
+        .circle_filled(rect.center(), CONTROL / 2.0, fill);
+
+    match call.recording.state {
+        RecordingState::Idle => {
+            ui.painter()
+                .circle_filled(rect.center(), 10.0, palette.danger);
+        }
+        RecordingState::Recording => {
+            theme::paint_icon(ui, Icon::Pause, rect, 22.0, Color32::WHITE);
+        }
+        RecordingState::Paused => {
+            theme::paint_icon(ui, Icon::Play, rect, 22.0, Color32::WHITE);
+        }
+    }
+
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(&tip);
+
+    if response.clicked() {
+        match call.recording.state {
+            RecordingState::Idle => {
+                app.actions.push(Action::StartCallRecording(selected_mode));
+            }
+            RecordingState::Recording => {
+                app.actions.push(Action::PauseCallRecording);
+            }
+            RecordingState::Paused => {
+                app.actions.push(Action::ResumeCallRecording);
+            }
+        }
+    } else if call.video
+        && call.recording.state == RecordingState::Idle
+        && response.secondary_clicked()
+    {
+        let next = match selected_mode {
+            RecordingMode::AudioVideo => RecordingMode::AudioOnly,
+            RecordingMode::AudioOnly => RecordingMode::AudioVideo,
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(mode_id, next));
+    }
+}
+
+fn format_recording_duration(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn format_recording_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1823,5 +2060,14 @@ mod tests {
         assert!((tall.width() - 1.0).abs() < 1e-6);
         assert!((tall.center().y - 0.5).abs() < 1e-6);
         assert!(tall.height() < 1.0);
+    }
+    #[test]
+    fn recording_duration_and_bytes_format_cleanly() {
+        assert_eq!(format_recording_duration(0), "00:00");
+        assert_eq!(format_recording_duration(65), "01:05");
+        assert_eq!(format_recording_duration(3661), "61:01");
+        assert_eq!(format_recording_bytes(512), "512 B");
+        assert_eq!(format_recording_bytes(1536), "1.5 KB");
+        assert_eq!(format_recording_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 }

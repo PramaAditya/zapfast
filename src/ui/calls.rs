@@ -197,6 +197,10 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
 
 /// Every call of the account, newest first, a row per run of alike calls.
 fn history(app: &mut App, ui: &mut egui::Ui) {
+    if app.call_filter == CallFilter::Recorded {
+        recorded_history(app, ui);
+        return;
+    }
     let palette = app.palette;
     let calls = visible_calls(app);
     if calls.is_empty() {
@@ -272,6 +276,146 @@ fn history(app: &mut App, ui: &mut egui::Ui) {
     app.actions.extend(actions);
 }
 
+fn recorded_history(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let visible: Vec<_> = app
+        .recorded_contacts
+        .iter()
+        .filter(|summary| {
+            app.chat(&summary.chat_id)
+                .is_none_or(|chat| !chat.locked || app.locked_folder_open())
+        })
+        .cloned()
+        .collect();
+    if visible.is_empty() {
+        let (title, body) = if app.recorded_contacts_loaded {
+            (
+                gettext(locale, "No recordings yet"),
+                gettext(locale, "Recorded calls and their transcripts appear here."),
+            )
+        } else {
+            (
+                gettext(locale, "Loading…"),
+                gettext(locale, "Reading recorded calls."),
+            )
+        };
+        Frame::new()
+            .inner_margin(Margin::symmetric(24, 0))
+            .show(ui, |ui| {
+                widgets::empty_state(ui, &palette, Icon::Phone, title.as_ref(), body.as_ref());
+            });
+        return;
+    }
+    let needle = crate::util::search_key(app.calls_search.trim());
+    let rows: Vec<_> = visible
+        .into_iter()
+        .filter(|summary| matches(app, &summary.chat_id, &needle))
+        .collect();
+    let mut actions = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("call-recorded-history")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if rows.is_empty() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    theme::text(
+                        ui,
+                        gettext(locale, "No matching recordings"),
+                        theme::regular(13.0),
+                        palette.secondary,
+                    );
+                });
+            }
+            for summary in &rows {
+                recorded_contact_row(app, ui, summary, &mut actions);
+            }
+            ui.add_space(12.0);
+        });
+    app.actions.extend(actions);
+}
+
+fn recorded_contact_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    summary: &crate::archive::RecordedContactSummary,
+    actions: &mut Vec<Action>,
+) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let name = app.display_name(&summary.chat_id);
+    let picture = app.avatar(&summary.chat_id);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, theme::ROW_HEIGHT), Sense::hover());
+    let response = ui
+        .interact(
+            rect,
+            egui::Id::new(("recorded-contact-row", &summary.chat_id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    theme::reveal_focus(&response);
+    if response.clicked() {
+        actions.push(Action::OpenContactRecordings(summary.chat_id.clone()));
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if response.hovered() {
+        widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
+    }
+    let avatar_rect =
+        Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
+    widgets::paint_avatar(
+        ui,
+        &palette,
+        avatar_rect,
+        &name,
+        &summary.chat_id,
+        picture.as_deref(),
+    );
+    let left = rect.left() + 76.0;
+    let right = rect.right() - 16.0;
+    let stamp = crate::util::chat_stamp(locale, summary.latest_started_at);
+    let stamp_galley = ui
+        .painter()
+        .layout_no_wrap(stamp, theme::regular(11.5), palette.dim);
+    let name_top = rect.top() + 14.0;
+    ui.painter().galley(
+        pos2(right - stamp_galley.size().x, name_top + 2.0),
+        stamp_galley.clone(),
+        palette.dim,
+    );
+    let name_line = widgets::line(
+        ui,
+        &name,
+        theme::medium(14.5),
+        palette.text,
+        (right - stamp_galley.size().x - 8.0 - left).max(0.0),
+        1,
+    );
+    name_line.paint(ui, pos2(left, name_top), palette.text);
+    let count_label = ngettext(locale, "{} recording", "{} recordings", summary.count as u32)
+        .replace("{}", &summary.count.to_string());
+    let dur_label = crate::util::call_length(locale, summary.total_duration_secs);
+    let mut sub = format!("{count_label} · {dur_label}");
+    if summary.has_video {
+        sub.push_str(" · ");
+        sub.push_str(gettext(locale, "Video").as_ref());
+    }
+    let detail = widgets::line(
+        ui,
+        &sub,
+        theme::regular(13.0),
+        palette.secondary,
+        (right - left).max(0.0),
+        1,
+    );
+    detail.paint(ui, pos2(left, rect.top() + 38.0), palette.secondary);
+}
+
 /// Stable id of a call filter chip, for tests.
 pub fn filter_chip_id(filter: CallFilter) -> egui::Id {
     egui::Id::new(("call-filter", filter as u8))
@@ -293,6 +437,7 @@ pub fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                     .tab_stop(match filter {
                         CallFilter::All => Stop::All,
                         CallFilter::Missed => Stop::Missed,
+                        CallFilter::Recorded => Stop::Missed,
                     });
             ui.ctx()
                 .data_mut(|data| data.insert_temp(filter_chip_id(filter), chip.rect));

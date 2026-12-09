@@ -586,6 +586,186 @@ fn sections(app: &App) -> Vec<Section> {
         ],
         audio_devices_panel,
     );
+    audio.block(Vec::new(), move |ui, _app| {
+        ui.add_space(6.0);
+        theme::text(
+            ui,
+            crate::i18n::gettext(locale, "Call Recording & Transcription (ElevenLabs Scribe v3)").as_ref(),
+            theme::semibold(13.5),
+            palette.text,
+        );
+        ui.add_space(4.0);
+    });
+    audio.row(
+        translated(locale, "Transcription API key (ElevenLabs Scribe v3)"),
+        translated(
+            locale,
+            "Stored in your OS keyring (or ELEVENLABS_TRANSCRIPTION_API_KEY env). Never written to settings.json.",
+        ),
+        move |ui, _app| {
+            let draft_id = egui::Id::new("settings-transcription-api-key-draft");
+            let status_id = egui::Id::new("settings-transcription-api-key-status");
+            let test_state_id = egui::Id::new("settings-transcription-api-key-test-state");
+            let mut draft = ui.data_mut(|data| {
+                data.get_temp::<String>(draft_id).unwrap_or_default()
+            });
+            let key_status = ui.data_mut(|data| {
+                data.get_temp::<String>(status_id).unwrap_or_else(|| {
+                    match crate::call_recording::credentials::load_transcription_api_key() {
+                        Ok(Some((
+                            _,
+                            crate::call_recording::credentials::TranscriptionKeySource::Keyring,
+                        ))) => "Saved in OS keyring".to_owned(),
+                        Ok(Some((
+                            _,
+                            crate::call_recording::credentials::TranscriptionKeySource::EnvVar,
+                        ))) => "Loaded from ELEVENLABS_TRANSCRIPTION_API_KEY env var".to_owned(),
+                        Ok(None) => "Not configured".to_owned(),
+                        Err(err) => format!("Keyring error: {err}"),
+                    }
+                })
+            });
+            let shared: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>> =
+                ui.data_mut(|data| {
+                    data.get_temp::<std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>>(
+                        test_state_id,
+                    )
+                    .unwrap_or_else(|| {
+                        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        data.insert_temp(test_state_id, std::sync::Arc::clone(&slot));
+                        slot
+                    })
+                });
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut draft)
+                            .password(true)
+                            .hint_text("sk_...")
+                            .font(theme::regular(13.0))
+                            .text_color(palette.text)
+                            .desired_width(180.0),
+                    );
+                    if response.changed() {
+                        ui.data_mut(|data| data.insert_temp(draft_id, draft.clone()));
+                    }
+                    if theme::soft_button(ui, &palette, None, "Save", false).clicked() {
+                        let next_status =
+                            match crate::call_recording::credentials::save_transcription_api_key(
+                                &draft,
+                            ) {
+                                Ok(()) => {
+                                    draft.clear();
+                                    ui.data_mut(|data| data.insert_temp(draft_id, draft));
+                                    "Saved in OS keyring".to_owned()
+                                }
+                                Err(err) => format!("Save failed: {err}"),
+                            };
+                        ui.data_mut(|data| data.insert_temp(status_id, next_status));
+                    }
+                    if theme::soft_button(ui, &palette, None, "Clear", false).clicked() {
+                        let next_status =
+                            match crate::call_recording::credentials::clear_transcription_api_key()
+                            {
+                                Ok(()) => {
+                                    ui.data_mut(|data| data.insert_temp(draft_id, String::new()));
+                                    "Not configured".to_owned()
+                                }
+                                Err(err) => format!("Clear failed: {err}"),
+                            };
+                        ui.data_mut(|data| data.insert_temp(status_id, next_status));
+                    }
+                    if theme::soft_button(ui, &palette, None, "Test Key", false).clicked() {
+                        let slot = std::sync::Arc::clone(&shared);
+                        let ctx = ui.ctx().clone();
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(Ok("Testing...".to_owned()));
+                        }
+                        std::thread::spawn(move || {
+                            let outcome = match crate::call_recording::credentials::load_transcription_api_key() {
+                                Ok(Some((key, _))) => {
+                                    crate::call_recording::credentials::test_transcription_api_key(
+                                        &key,
+                                    )
+                                    .map_err(|err| err.to_string())
+                                }
+                                Ok(None) => {
+                                    Err("No ElevenLabs transcription API key configured.".to_owned())
+                                }
+                                Err(err) => Err(err.to_string()),
+                            };
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(outcome);
+                            }
+                            ctx.request_repaint();
+                        });
+                    }
+                });
+                theme::text(ui, &key_status, theme::regular(11.5), palette.secondary);
+                if let Ok(guard) = shared.lock()
+                    && let Some(result) = guard.as_ref()
+                {
+                    let (msg, color) = match result {
+                        Ok(ok) => (ok.as_str(), palette.accent),
+                        Err(err) => (err.as_str(), palette.danger),
+                    };
+                    theme::text(ui, msg, theme::regular(11.5), color);
+                }
+            });
+        },
+    );
+    audio.row(
+        translated(locale, "Auto-transcribe call recordings"),
+        translated(
+            locale,
+            "Automatically transcribe finished call recordings using ElevenLabs Scribe v3.",
+        ),
+        move |ui, app| {
+            let mut value = app.settings.call_recording.auto_transcribe;
+            let response = widgets::switch(ui, &palette, &mut value);
+            theme::reveal_focus(&response);
+            if response.changed() {
+                let mut updated = app.settings.call_recording.clone();
+                updated.auto_transcribe = value;
+                app.actions.push(Action::SetCallRecordingSettings(updated));
+            }
+        },
+    );
+    audio.row(
+        translated(locale, "Transcription language"),
+        translated(
+            locale,
+            "Language hint for ElevenLabs Scribe v3 transcription.",
+        ),
+        move |ui, app| {
+            ui.horizontal_wrapped(|ui| {
+                let languages: [(Option<&str>, &str); 6] = [
+                    (None, "Auto-detect"),
+                    (Some("id"), "Indonesian (id)"),
+                    (Some("en"), "English (en)"),
+                    (Some("ar"), "Arabic (ar)"),
+                    (Some("ja"), "Japanese (ja)"),
+                    (Some("ms"), "Malay (ms)"),
+                ];
+                for (code, label) in languages {
+                    let selected = app.settings.call_recording.language.as_deref() == code;
+                    if theme::soft_button(ui, &palette, None, label, selected).clicked() {
+                        let mut updated = app.settings.call_recording.clone();
+                        updated.language = code.map(str::to_owned);
+                        app.actions.push(Action::SetCallRecordingSettings(updated));
+                    }
+                }
+            });
+        },
+    );
+    audio.block(Vec::new(), move |ui, _app| {
+        let note = crate::i18n::gettext(
+            locale,
+            "Recordings are stored per account under your local recordings folder. Audio (.ogg) is uploaded only when transcribing.",
+        );
+        widgets::rich_text(ui, &note, theme::regular(12.0), palette.secondary);
+        ui.add_space(6.0);
+    });
 
     let mut privacy = Section::new(translated(locale, "Privacy"));
     let receipts_note = if app.account_receipts_off {

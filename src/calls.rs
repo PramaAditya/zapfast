@@ -187,6 +187,8 @@ pub struct CallUpdate {
     pub camera: Option<String>,
     /// Who else is on the call, for a group call; `None` for a one-to-one call.
     pub group: Option<GroupCall>,
+    /// Live call recording state for the UI (default idle).
+    pub recording: crate::call_recording::RecordingSnapshot,
 }
 
 /// The people on a group call besides us, as the call's roster names them.
@@ -244,6 +246,7 @@ impl CallUpdate {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         }
     }
 
@@ -1649,6 +1652,8 @@ pub struct Call {
     join_task: Option<tokio::task::AbortHandle>,
     /// Optional ElevenLabs AI call audio bridge (for AI-driven voice calls).
     ai_bridge: Option<crate::ai_call::bridge::AiCallBridge>,
+    /// Lock-free-fast-path tap hub for non-blocking call audio/video recording.
+    recording_tap: crate::call_recording::RecordingTapHub,
 }
 
 /// What a group call's own signaling says about who is on it.
@@ -1955,14 +1960,28 @@ impl Call {
             // The camera, if one started, is released as the pipeline drops.
             return Err(Cancelled.into());
         }
+        let recording_tap = crate::call_recording::RecordingTapHub::new();
+        let tap_for_hw = if ai_config.is_some() {
+            None
+        } else {
+            Some(recording_tap.clone())
+        };
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
-        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
+        let (mic, mic_rx) =
+            AudioInput::spawn_with_tap(microphone.clone(), &far_end, tap_for_hw.clone());
+        let (output, output_tx) =
+            AudioOutput::spawn_with_tap(speaker.clone(), &far_end, tap_for_hw);
 
         let (ai_bridge, voip_mic_rx, voip_speaker_tx, ai_updates) = match ai_config {
             Some(cfg) => {
                 let (bridge, br_mic_rx, br_spk_tx, updates_rx) =
-                    crate::ai_call::bridge::AiCallBridge::spawn(generation, cfg, mic_rx, output_tx);
+                    crate::ai_call::bridge::AiCallBridge::spawn_with_tap(
+                        generation,
+                        cfg,
+                        mic_rx,
+                        output_tx,
+                        Some(recording_tap.clone()),
+                    );
                 (Some(bridge), br_mic_rx, br_spk_tx, Some(updates_rx))
             }
             None => (None, mic_rx, output_tx, None),
@@ -2026,6 +2045,7 @@ impl Call {
                 group: None,
                 join_task: None,
                 ai_bridge,
+                recording_tap,
             },
             frames,
             ai_updates,
@@ -2069,6 +2089,7 @@ impl Call {
             group,
             join_task: None,
             ai_bridge: None,
+            recording_tap: crate::call_recording::RecordingTapHub::new(),
         }
     }
 
@@ -2117,9 +2138,12 @@ impl Call {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
         }
+        let recording_tap = crate::call_recording::RecordingTapHub::new();
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
-        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
+        let (mic, mic_rx) =
+            AudioInput::spawn_with_tap(microphone.clone(), &far_end, Some(recording_tap.clone()));
+        let (output, output_tx) =
+            AudioOutput::spawn_with_tap(speaker.clone(), &far_end, Some(recording_tap.clone()));
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2176,6 +2200,7 @@ impl Call {
                 }),
                 join_task: Some(task.abort_handle()),
                 ai_bridge: None,
+                recording_tap,
             },
             frames,
         ))
@@ -2218,9 +2243,12 @@ impl Call {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
         }
+        let recording_tap = crate::call_recording::RecordingTapHub::new();
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
-        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
+        let (mic, mic_rx) =
+            AudioInput::spawn_with_tap(microphone.clone(), &far_end, Some(recording_tap.clone()));
+        let (output, output_tx) =
+            AudioOutput::spawn_with_tap(speaker.clone(), &far_end, Some(recording_tap.clone()));
         let endpoints = pipe
             .as_ref()
             .map(|(pipeline, _)| (pipeline.source(), pipeline.sink()));
@@ -2294,6 +2322,7 @@ impl Call {
                 }),
                 join_task: Some(task.abort_handle()),
                 ai_bridge: None,
+                recording_tap,
             },
             frames,
         ))
@@ -2411,6 +2440,7 @@ impl Call {
             group: None,
             join_task: None,
             ai_bridge: None,
+            recording_tap: crate::call_recording::RecordingTapHub::new(),
         }
     }
 
@@ -2430,6 +2460,22 @@ impl Call {
 
     pub fn is_video(&self) -> bool {
         self.video
+    }
+
+    pub fn recording_tap(&self) -> crate::call_recording::RecordingTapHub {
+        self.recording_tap.clone()
+    }
+
+    pub fn is_ai_call(&self) -> bool {
+        self.ai_bridge.is_some()
+    }
+
+    pub fn from_me(&self) -> bool {
+        self.direction == CallDirection::Outgoing
+    }
+
+    pub fn chat_id(&self) -> &str {
+        &self.chat
     }
 
     /// The live handle, once the call has one.
@@ -2460,6 +2506,7 @@ impl Call {
             speaker: self.speaker_device.clone(),
             camera: self.camera.clone(),
             group: self.group.as_ref().map(GroupRoster::view),
+            recording: crate::call_recording::RecordingSnapshot::default(),
         }
     }
 
@@ -2630,8 +2677,16 @@ impl Call {
         }
         require_video(self.video, pipe.is_some())?;
         let far_end = crate::call_audio::FarEnd::new();
-        let (mic, mic_rx) = AudioInput::spawn(microphone.clone(), &far_end);
-        let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
+        let (mic, mic_rx) = AudioInput::spawn_with_tap(
+            microphone.clone(),
+            &far_end,
+            Some(self.recording_tap.clone()),
+        );
+        let (output, output_tx) = AudioOutput::spawn_with_tap(
+            speaker.clone(),
+            &far_end,
+            Some(self.recording_tap.clone()),
+        );
 
         let voip = client.voip();
         // From here the library owns the answer: if it fails, its own guard ends the call with the
@@ -4102,6 +4157,7 @@ mod tests {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         }
     }
 
@@ -4823,6 +4879,7 @@ mod tests {
             group: None,
             join_task: None,
             ai_bridge: None,
+            recording_tap: crate::call_recording::RecordingTapHub::new(),
         }
     }
 

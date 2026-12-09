@@ -1,6 +1,6 @@
 ---
 title: "Call Recording 3: Live Call Controls & Per-Contact Recordings Library UI"
-status: todo
+status: done
 priority: high
 created_at: 2026-12-07T23:37:03+07:00
 tags:

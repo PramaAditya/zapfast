@@ -298,11 +298,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         } else if app.info_visible() {
             // After what the composer was in the middle of: the media view
             // goes back to the overview, and the overview closes the panel.
-            let media = matches!(
+            let subview = matches!(
                 app.info.as_ref().map(|info| info.view),
-                Some(InfoView::Media(_))
+                Some(InfoView::Media(_) | InfoView::Recordings)
             );
-            actions.push(if media {
+            actions.push(if subview {
                 Action::ShowInfo(InfoView::Overview)
             } else {
                 Action::CloseInfo
@@ -1309,6 +1309,7 @@ mod tests {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         });
         assert_eq!(press_in_list(&mut app, &ctx, &chat, Key::R), []);
         app.call_surface_hidden = true;
@@ -1491,6 +1492,7 @@ mod tests {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         });
         let (actions, spoken) = in_list_with(
             &mut app,
@@ -1657,6 +1659,7 @@ mod tests {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         });
         app.call_fullscreen = true;
         let ctx = egui::Context::default();
@@ -2584,6 +2587,7 @@ mod tests {
             speaker: None,
             camera: None,
             group: None,
+            recording: crate::call_recording::RecordingSnapshot::default(),
         });
         press(&mut app, &ctx, Key::Num2, modifiers);
         assert!(app.actions.is_empty(), "{:?}", app.actions);

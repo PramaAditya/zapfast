@@ -966,6 +966,134 @@ impl Archive {
         let _ = connection.pragma_update(None, "query_only", true);
         Ok(Self { connection })
     }
+
+    /// Lists recorded WhatsApp voice/video/AI calls for MCP, excluding locked chats.
+    pub fn mcp_list_call_recordings(
+        &self,
+        chat_jid_or_contact: Option<&str>,
+        has_video: Option<bool>,
+        include_transcript: bool,
+        limit: usize,
+    ) -> anyhow::Result<Vec<McpCallRecording>> {
+        let rows = match chat_jid_or_contact.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(input) => {
+                let mut jids = self.mcp_resolve_jids(input);
+                let pattern = format!("%{}%", input.to_lowercase());
+                if let Ok(mut stmt) = self.connection.prepare(
+                    "SELECT id FROM chats
+                     WHERE COALESCE(locked, 0) = 0
+                       AND (LOWER(COALESCE(name, '')) LIKE ?1 OR LOWER(id) LIKE ?1)",
+                ) && let Ok(found) = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))
+                {
+                    for jid in found.flatten() {
+                        if !jids.contains(&jid) {
+                            jids.push(jid);
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = self.connection.prepare(
+                    "SELECT id FROM contacts
+                     WHERE LOWER(COALESCE(name, '')) LIKE ?1
+                        OR LOWER(COALESCE(push_name, '')) LIKE ?1
+                        OR LOWER(id) LIKE ?1",
+                ) && let Ok(found) = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))
+                {
+                    for jid in found.flatten() {
+                        if !jids.contains(&jid) {
+                            jids.push(jid);
+                        }
+                    }
+                }
+
+                let mut combined = Vec::new();
+                let mut seen_ids = std::collections::HashSet::new();
+                for jid in &jids {
+                    for row in self.list_all_recordings(Some(jid), has_video, false, limit)? {
+                        if seen_ids.insert(row.id.clone()) {
+                            combined.push(row);
+                        }
+                    }
+                }
+                combined.sort_by_key(|a| std::cmp::Reverse(a.started_at));
+                combined.truncate(limit);
+                combined
+            }
+            None => self.list_all_recordings(None, has_video, false, limit)?,
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let contact_name = self
+                .connection
+                .query_row(
+                    "SELECT NULLIF(name, '') FROM chats WHERE id = ?1",
+                    params![row.chat_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .or_else(|| {
+                    self.connection
+                        .query_row(
+                            "SELECT COALESCE(NULLIF(name, ''), NULLIF(push_name, ''))
+                             FROM contacts WHERE id = ?1",
+                            params![row.chat_id],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten()
+                })
+                .unwrap_or_else(|| row.chat_id.clone());
+
+            out.push(McpCallRecording {
+                id: row.id,
+                chat_jid: row.chat_id,
+                contact_name,
+                started_at: row.started_at,
+                duration_secs: row.duration_secs,
+                from_me: row.from_me,
+                has_video: row.has_video,
+                is_ai_call: row.is_ai_call,
+                is_group: row.is_group,
+                audio_path: row.audio_path,
+                video_path: row.video_path,
+                transcript_md_path: row.transcript_md_path,
+                transcript_json_path: row.transcript_json_path,
+                audio_size_bytes: row.audio_size_bytes,
+                video_size_bytes: row.video_size_bytes,
+                transcript_status: row.transcript_status.as_str().to_owned(),
+                transcript_text: if include_transcript {
+                    row.transcript_text
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct McpCallRecording {
+    pub id: String,
+    pub chat_jid: String,
+    pub contact_name: String,
+    pub started_at: i64,
+    pub duration_secs: u64,
+    pub from_me: bool,
+    pub has_video: bool,
+    pub is_ai_call: bool,
+    pub is_group: bool,
+    pub audio_path: String,
+    pub video_path: Option<String>,
+    pub transcript_md_path: Option<String>,
+    pub transcript_json_path: Option<String>,
+    pub audio_size_bytes: u64,
+    pub video_size_bytes: u64,
+    pub transcript_status: String,
+    pub transcript_text: Option<String>,
 }
 
 #[cfg(test)]
@@ -1088,5 +1216,106 @@ mod tests {
             .unwrap();
         assert_eq!(last.id, "m3");
         assert_eq!(last.sender_name.as_deref(), Some("Budi Santoso Full"));
+    }
+
+    #[test]
+    fn mcp_list_call_recordings_respects_locked_and_include_transcript() {
+        let archive = Archive::in_memory().unwrap();
+        archive
+            .connection
+            .execute(
+                "INSERT INTO chats (id, name, kind, locked) VALUES (?1, ?2, 'individual', ?3)",
+                params!["628123456789@s.whatsapp.net", "Budi", 0i64],
+            )
+            .unwrap();
+        archive
+            .connection
+            .execute(
+                "INSERT INTO chats (id, name, kind, locked) VALUES (?1, ?2, 'individual', ?3)",
+                params!["628999888777@s.whatsapp.net", "Secret", 1i64],
+            )
+            .unwrap();
+        archive
+            .connection
+            .execute(
+                "INSERT INTO call_recordings (
+                    id, chat_id, started_at, duration_secs, from_me, has_video,
+                    is_ai_call, is_group, audio_path, video_path,
+                    transcript_md_path, transcript_json_path,
+                    audio_size_bytes, video_size_bytes,
+                    transcript_status, transcript_text
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    "rec-1",
+                    "628123456789@s.whatsapp.net",
+                    1700000100i64,
+                    45i64,
+                    1i64,
+                    1i64,
+                    0i64,
+                    0i64,
+                    "/tmp/rec-1.ogg",
+                    Some("/tmp/rec-1.mp4"),
+                    Some("/tmp/rec-1.md"),
+                    Some("/tmp/rec-1.json"),
+                    1234i64,
+                    5678i64,
+                    "done",
+                    Some("Halo Budi, apa kabar?"),
+                ],
+            )
+            .unwrap();
+
+        archive
+            .connection
+            .execute(
+                "INSERT INTO call_recordings (
+                    id, chat_id, started_at, duration_secs, from_me, has_video,
+                    is_ai_call, is_group, audio_path, video_path,
+                    transcript_md_path, transcript_json_path,
+                    audio_size_bytes, video_size_bytes,
+                    transcript_status, transcript_text
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    "rec-locked",
+                    "628999888777@s.whatsapp.net",
+                    1700000200i64,
+                    30i64,
+                    0i64,
+                    0i64,
+                    0i64,
+                    0i64,
+                    "/tmp/rec-locked.ogg",
+                    None::<&str>,
+                    None::<&str>,
+                    None::<&str>,
+                    999i64,
+                    0i64,
+                    "none",
+                    None::<&str>,
+                ],
+            )
+            .unwrap();
+
+        let all = archive
+            .mcp_list_call_recordings(None, None, true, 20)
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "rec-1");
+        assert_eq!(all[0].contact_name, "Budi");
+        assert_eq!(all[0].audio_path, "/tmp/rec-1.ogg");
+        assert_eq!(all[0].video_path.as_deref(), Some("/tmp/rec-1.mp4"));
+        assert_eq!(all[0].transcript_md_path.as_deref(), Some("/tmp/rec-1.md"));
+        assert_eq!(
+            all[0].transcript_text.as_deref(),
+            Some("Halo Budi, apa kabar?")
+        );
+
+        let by_name = archive
+            .mcp_list_call_recordings(Some("budi"), Some(true), false, 20)
+            .unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].id, "rec-1");
+        assert!(by_name[0].transcript_text.is_none());
     }
 }

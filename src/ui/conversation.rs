@@ -2688,6 +2688,8 @@ struct View<'a> {
     mention_names: &'a dyn Fn(&str) -> String,
     avatars: &'a HashMap<String, Option<PathBuf>>,
     contacts: &'a HashMap<String, crate::model::Contact>,
+    recorded_call_messages: Option<&'a HashMap<String, String>>,
+    contact_recordings: Option<&'a [crate::archive::RecordingRow]>,
     now: i64,
     /// Animate media only while this window is active.
     animate: bool,
@@ -3117,6 +3119,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         account_receipts_off: app.account_receipts_off,
         poll_voting: &app.poll_voting,
         interactive_pending: &app.interactive_sending,
+        recorded_call_messages: app.recorded_call_messages.get(&chat.id),
+        contact_recordings: app.contact_recordings.get(&chat.id).map(Vec::as_slice),
         selecting: app
             .selection
             .as_ref()
@@ -7133,6 +7137,8 @@ pub(crate) fn list_menu(
         mention_names: &mention_names,
         avatars: &avatars,
         contacts: &app.contacts,
+        recorded_call_messages: app.recorded_call_messages.get(&chat.id),
+        contact_recordings: app.contact_recordings.get(&chat.id).map(Vec::as_slice),
         now: crate::util::now(),
         // A row drawn outside the conversation holds still.
         animate: false,
@@ -8581,7 +8587,36 @@ fn content(
             } else {
                 palette.accent
             };
-            call_entry(ui, &palette, &entry, view.locale, tint, width, reserve)
+            let footer = call_entry(ui, &palette, &entry, view.locale, tint, width, reserve);
+            let is_recorded = view
+                .recorded_call_messages
+                .is_some_and(|m| m.contains_key(&message.id))
+                || view.contact_recordings.is_some_and(|rows| {
+                    rows.iter()
+                        .any(|r| (r.started_at - message.timestamp).abs() <= 120)
+                });
+            if is_recorded {
+                ui.add_space(4.0);
+                let chip = ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!(
+                                "● {}",
+                                crate::i18n::gettext(view.locale, "Recorded")
+                            ))
+                            .font(theme::medium(11.5))
+                            .color(palette.accent),
+                        )
+                        .fill(palette.surface_active)
+                        .corner_radius(10.0)
+                        .min_size(vec2(0.0, 20.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if chip.clicked() {
+                    actions.push(Action::OpenContactRecordings(view.chat.id.clone()));
+                }
+            }
+            footer
         }
         Content::Revoked => {
             mirrored_row(
@@ -12854,6 +12889,8 @@ mod tests {
             mention_names: &mention_names,
             avatars: &avatars,
             contacts: &app.contacts,
+            recorded_call_messages: None,
+            contact_recordings: None,
             now: 0,
             animate: false,
             player: &app.player,

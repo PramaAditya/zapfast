@@ -1,6 +1,6 @@
 ---
 title: "Call Recording 4: MCP `list_call_recordings` Tool & End-to-End Verification"
-status: todo
+status: done
 priority: medium
 created_at: 2026-12-07T23:37:04+07:00
 tags:

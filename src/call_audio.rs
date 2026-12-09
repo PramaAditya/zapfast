@@ -576,6 +576,15 @@ impl AudioInput {
         target: Option<String>,
         far_end: &FarEnd,
     ) -> (Self, async_channel::Receiver<Vec<i16>>) {
+        Self::spawn_with_tap(target, far_end, None)
+    }
+
+    /// Starts the microphone with an optional non-blocking recording tap.
+    pub fn spawn_with_tap(
+        target: Option<String>,
+        far_end: &FarEnd,
+        tap: Option<crate::call_recording::RecordingTapHub>,
+    ) -> (Self, async_channel::Receiver<Vec<i16>>) {
         let (out, rx) = async_channel::bounded::<Vec<i16>>(4);
         // Unbounded so a device the user picks while the pump is busy is never dropped: a capacity
         // of one would silently discard the newer selection when two arrive before the pump reads
@@ -593,6 +602,7 @@ impl AudioInput {
             target.clone(),
             Arc::clone(&opens),
             far_end.clone(),
+            tap,
         ));
         (
             Self {
@@ -624,6 +634,7 @@ async fn mic_pump(
     initial: Option<String>,
     opens: Arc<AtomicUsize>,
     far_end: FarEnd,
+    tap: Option<crate::call_recording::RecordingTapHub>,
 ) {
     let mut target = initial;
     loop {
@@ -658,6 +669,9 @@ async fn mic_pump(
                 frame = reader.frames.recv() => {
                     match frame {
                         Ok(frame) => {
+                            if let Some(tap) = &tap {
+                                tap.push_local_audio(&frame);
+                            }
                             if out.send(frame).await.is_err() {
                                 // The engine dropped its port: the call is over.
                                 return;
@@ -895,6 +909,15 @@ impl AudioOutput {
         target: Option<String>,
         far_end: &FarEnd,
     ) -> (Self, async_channel::Sender<Vec<i16>>) {
+        Self::spawn_with_tap(target, far_end, None)
+    }
+
+    /// Starts the speaker with an optional non-blocking recording tap.
+    pub fn spawn_with_tap(
+        target: Option<String>,
+        far_end: &FarEnd,
+        tap: Option<crate::call_recording::RecordingTapHub>,
+    ) -> (Self, async_channel::Sender<Vec<i16>>) {
         let (tx, rx) = async_channel::bounded::<Vec<i16>>(SPEAKER_QUEUE);
         // Unbounded for the same reason the microphone's is: a newer device selection must not be
         // dropped because the previous one has not been read yet.
@@ -916,6 +939,7 @@ impl AudioOutput {
                 relink: Arc::clone(&relink),
             },
             far_end.clone(),
+            tap,
         ));
         (
             Self {
@@ -991,6 +1015,7 @@ async fn play_pump(
     initial: Option<String>,
     health: SpeakerHealth,
     far_end: FarEnd,
+    tap: Option<crate::call_recording::RecordingTapHub>,
 ) {
     let SpeakerHealth {
         opens,
@@ -1034,6 +1059,9 @@ async fn play_pump(
                 frame = rx.recv() => {
                     match frame {
                         Ok(frame) => {
+                            if let Some(tap) = &tap {
+                                tap.push_remote_audio(&frame);
+                            }
                             if writer.send(frame).await.is_err() {
                                 // The writer ended, either from a stall or from its device going away.
                                 break;
