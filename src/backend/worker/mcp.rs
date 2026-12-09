@@ -1772,8 +1772,11 @@ impl Worker {
     }
 
     fn mcp_login_status(&self) -> LoginStatusResponse {
-        let connected = self.connected_client().is_some();
-        if connected {
+        let linked = self.connected_client().is_some()
+            && self.qr.is_none()
+            && self.pair_code.is_none()
+            && self.me_pn.is_some();
+        if linked {
             return LoginStatusResponse {
                 success: true,
                 status: "connected".to_owned(),
@@ -1837,7 +1840,11 @@ impl Worker {
     }
 
     fn mcp_start_login(&mut self, req: LoginStartRequest) -> LoginStatusResponse {
-        if self.connected_client().is_some() {
+        if self.connected_client().is_some()
+            && self.qr.is_none()
+            && self.pair_code.is_none()
+            && self.me_pn.is_some()
+        {
             return self.mcp_login_status();
         }
         let mode = req.mode.as_deref().unwrap_or("qr").to_ascii_lowercase();
