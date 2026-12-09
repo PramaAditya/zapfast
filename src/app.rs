@@ -2697,6 +2697,23 @@ impl App {
         };
     }
 
+    /// Starts all account backends immediately when running in `--headless` mode
+    /// (without waiting for an egui window frame).
+    pub fn start_headless(&mut self) {
+        for account in &mut self.accounts {
+            if let Some(permit) = account.backend.take_startup() {
+                let _ = permit.send(());
+            }
+        }
+    }
+
+    /// Drains pending backend events in `--headless` mode so channels stay bounded.
+    pub fn drain_headless_events(&mut self) {
+        for account in &mut self.accounts {
+            let _ = account.backend.poll();
+        }
+    }
+
     /// Initializes a newly created window.
     pub fn attach(&mut self, ctx: &egui::Context) {
         // Texture handles belong to the window's egui context. Keep the

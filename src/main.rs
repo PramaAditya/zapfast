@@ -380,9 +380,11 @@ fn run() -> eframe::Result<()> {
         .map_err(|error| eframe::Error::AppCreation(error.into()))?
     };
     if cli.headless {
+        app.start_headless();
         log::info!("ZapFast running in headless mode (no GUI window; send `zapfast quit` to stop)");
         let commands = instance.as_ref().map(|guard| guard.commands());
         loop {
+            app.drain_headless_events();
             if let Some(queue) = &commands {
                 let drained: Vec<_> = queue
                     .lock()
