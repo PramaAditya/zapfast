@@ -1353,7 +1353,7 @@ impl Worker {
         let contact_name = self.recording_contact_name(&chat_id);
         let output_dir = self.dirs.contact_recordings_dir(&chat_id, &contact_name);
 
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         let started_at = now.timestamp().as_second();
         let base_stem = now.strftime("%Y-%m-%d_%H-%M-%S").to_string();
         let mut file_stem = base_stem.clone();

@@ -2127,7 +2127,7 @@ fn start_ai_call_dialog(app: &mut App, ui: &mut egui::Ui, chat: &str) {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::widgets::switch(ui, &palette, &mut live_monitor).changed() {
+                    if super::widgets::switch(ui, &mut live_monitor).changed() {
                         ui.data_mut(|d| d.insert_temp(monitor_id, live_monitor));
                     }
                 });

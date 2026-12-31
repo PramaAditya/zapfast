@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use jiff::{Timestamp, Zoned, civil};
+use jiff::{Timestamp, ZonedDateTime, civil};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -33,7 +33,7 @@ fn bridge_addr() -> SocketAddr {
 
 fn format_unix_iso(ts: i64) -> String {
     if let Ok(stamp) = Timestamp::from_second(ts) {
-        let zoned = stamp.to_zoned(jiff::tz::TimeZone::system());
+        let zoned = stamp.to_zoned_datetime(jiff::tz::TimeZone::system());
         return zoned.strftime("%Y-%m-%dT%H:%M:%S").to_string();
     }
     ts.to_string()
@@ -41,7 +41,7 @@ fn format_unix_iso(ts: i64) -> String {
 
 fn format_unix_space(ts: i64) -> String {
     if let Ok(stamp) = Timestamp::from_second(ts) {
-        let zoned = stamp.to_zoned(jiff::tz::TimeZone::system());
+        let zoned = stamp.to_zoned_datetime(jiff::tz::TimeZone::system());
         return zoned.strftime("%Y-%m-%d %H:%M:%S").to_string();
     }
     ts.to_string()
@@ -52,16 +52,16 @@ fn parse_iso_to_unix(input: &str) -> Result<i64, String> {
     if let Ok(ts) = trimmed.parse::<Timestamp>() {
         return Ok(ts.as_second());
     }
-    if let Ok(zoned) = trimmed.parse::<Zoned>() {
+    if let Ok(zoned) = trimmed.parse::<ZonedDateTime>() {
         return Ok(zoned.timestamp().as_second());
     }
     if let Ok(dt) = trimmed.parse::<civil::DateTime>()
-        && let Ok(zoned) = dt.to_zoned(jiff::tz::TimeZone::system())
+        && let Ok(zoned) = dt.to_zoned_datetime(jiff::tz::TimeZone::system())
     {
         return Ok(zoned.timestamp().as_second());
     }
     if let Ok(date) = trimmed.parse::<civil::Date>()
-        && let Ok(zoned) = date.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::system())
+        && let Ok(zoned) = date.at(0, 0, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::system())
     {
         return Ok(zoned.timestamp().as_second());
     }

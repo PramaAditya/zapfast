@@ -509,7 +509,9 @@ async fn run_session(
         .context("TCP connect to ElevenLabs failed")?;
     let _ = tcp.set_nodelay(true);
 
-    let tls = whatsapp_rust::transport::default_tls_connector()
+    let connector = whatsapp_rust::transport::default_tls_connector()
+        .map_err(|error| anyhow::anyhow!("Could not create TLS connector: {error}"))?;
+    let tls = connector
         .wrap(&host, tcp)
         .await
         .map_err(|error| anyhow::anyhow!("TLS handshake to ElevenLabs failed: {error}"))?;

@@ -758,7 +758,7 @@ fn sections(app: &App) -> Vec<Section> {
         ),
         move |ui, app| {
             let mut value = app.settings.call_recording.auto_transcribe;
-            let response = widgets::switch(ui, &palette, &mut value);
+            let response = widgets::switch(ui, &mut value);
             theme::reveal_focus(&response);
             if response.changed() {
                 let mut updated = app.settings.call_recording.clone();
