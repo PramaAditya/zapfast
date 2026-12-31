@@ -87,8 +87,9 @@ protocol. These notes are for coding agents and new contributors.
   Views draw the active account through `App`'s `Deref` to `Account`.
   A navigation rail (`src/ui/rail.rs`) runs down the left of the chat list
   on every platform, 52 points wide and a shade darker than the list:
-  Chats and Calls at the top, the one on screen lit (Calls and Starred
-  are left through Chats or Escape, never toggled); Starred, Archived and
+  Chats, Calls, Updates and Communities at the top, the one on screen lit
+  (Calls, Updates, Communities and Starred are left through Chats or Escape,
+  never toggled); Starred, Archived and
   Locked (while there are such chats; they open in the list column),
   Settings and our own avatar at the bottom. While the list is hidden the
   chats' avatars fill it between the two (`chats::compact_list`); beside the
@@ -119,6 +120,17 @@ protocol. These notes are for coding agents and new contributors.
   migration checkpoints the old WAL and verifies an encrypted staging file before
   atomic replacement. A locked or missing key stops linking; never fall back to
   a disposable archive. Tests use fixtures and mock credentials only.
+  Each history chunk, and each run of runtime events already queued (up to
+  `EVENT_BATCH` or `EVENT_BATCH_TIME`), commits once (`Archive::begin_batch`):
+  committed write by write, a first sync wrote fifteen times the archive's
+  size (#839). Archive transactions are `archive::Batch`es, savepoints that
+  nest inside such a batch, never `unchecked_transaction` on the worker's
+  connection. `write_batching::history_write_bench` (ignored) measures it.
+  Each message a group receives refreshes its chat row, and with it the unread
+  mention (`Archive::unread_mention`). That counts out the unread window on the
+  `messages_incoming` index and reads only rows in `messages_mentioning`:
+  reading the window's rows made a long catch-up quadratic.
+  `catch_up_bench::catch_up_bench` (ignored) measures a catch-up.
 - `src/model.rs` holds the app's own types. Views never touch a protobuf;
   the worker translates in `classify()` and `parse_conversation()`.
 - A motion photo is a photo plus a short clip sent as a second message in an
@@ -321,6 +333,15 @@ protocol. These notes are for coding agents and new contributors.
   and the phone's own message, filed later, retires it
   (`retire_local_call_twins`); local entries are never sent, read-receipted, reacted to or forwarded. The
   Calls page reads `archive::call_log` per account.
+- Status updates (the Updates page, `src/ui/updates.rs`; the worker's
+  `backend/worker/statuses.rs`) are filed in the archive's `statuses` table
+  for their 24 hours, with each post's raw protobuf so its picture can be
+  downloaded again. Posting goes through `client.status()` to the audience
+  the phone's synced status privacy names, never a wider one: an unsynced
+  audience, a restricted one that resolves to nobody, or a deny list naming
+  a privacy id with no known number refuses the post. The viewer marks a
+  post seen (`Action::MarkStatusViewed`) only while the person sees it, and
+  its receipt follows the account's read-receipt setting and privacy.
 - Poll creation, voting, and decryption use whatsapp-rust's `Client::polls()`.
   `backend/worker/polls.rs` retains the original creator identity and key in the
   encrypted archive; `archive/polls.rs` keeps each voter's latest timestamp and
@@ -369,7 +390,13 @@ protocol. These notes are for coding agents and new contributors.
   platform's picture over it afterwards (Apple Color Emoji, Segoe UI Emoji
   through DirectWrite, or the desktop's bitmap emoji font, with the bundled
   Noto behind them). New pictures are drawn on its worker thread; tests and
-  demo builds draw them inside the frame. The interface font is the
+  demo builds draw them inside the frame. Pickers and `:` completions list
+  emoji through `emoji::catalogue` / `emoji::lookup`, which stop at the
+  bundled font's emoji version (`BUNDLED_VERSION`), so an `emojis` update
+  never offers an emoji no font draws; when updating
+  `assets/fonts/NotoColorEmoji.ttf` (the CBDT build from googlefonts/noto-emoji,
+  not COLRv1), raise it, and a test checks the font draws every offered emoji.
+  The interface font is the
   platform's own (`fastframe_fonts::Primary::System`), and Inter in tests.
   fastframe-emoji's `EmojiPlugin` (added in `App::attach`) colours the
   emoji in every other egui text: labels, menus, tooltips, text fields. It
@@ -514,10 +541,11 @@ protocol. These notes are for coding agents and new contributors.
   showing without saying so (Hyprland does for a window covered by a
   fullscreen or maximized one, #190), and a vsync swap there blocks the event
   loop and its ping replies, so the compositor calls the app unresponsive.
-  The shared egui fork (crmne/egui apps-0.36.2, emilk/egui#8631) presents
-  without a blocking swap on Wayland, paces frames by frame callbacks, and
-  runs only `App::logic` when a redraw is 250 ms overdue; the winit fork
-  (apps-0.30, rust-windowing/winit#4709) reports `suspended` as `Occluded`.
+  egui 0.37 (emilk/egui#8631) presents without a blocking swap on Wayland,
+  paces frames by frame callbacks, and runs only `App::logic` when a redraw
+  is 250 ms overdue; the shared egui fork (crmne/egui apps-0.37) lets winit
+  commit for an occluded window, and the winit fork (apps-0.30,
+  rust-windowing/winit#4709) reports `suspended` as `Occluded`.
   Vsync stays on elsewhere. Spotifast, RekordFlash and TonePush pin the same
   two revisions; move them together. Repaints are event-driven, so nothing
   spins.
@@ -573,14 +601,17 @@ protocol. These notes are for coding agents and new contributors.
   on sets `hide_intent`, the window is destroyed, and a headless loop keeps
   calling `App::background_frame` (the link, the archive, the tray) until
   the tray, a clicked notification, or another launch sets `wants_show`,
-  when a new window is made. `Shell::run` marks its thread as the UI thread,
+  when a new window is made. Between ticks the shell sleeps until a repaint
+  the tick asked for is due (at most 30 s) or the waker wakes it, so work
+  only the clock brings due asks for a repaint at its deadline
+  (`App::next_clock_deadline`). `Shell::run` marks its thread as the UI thread,
   where `fastframe_file::write` panics in debug: settings and the roster go
   through `App::files` (a `fastframe_file::Writer`) with `save_to`, flushed
   in `App::shutdown` and before a suspend is acknowledged, and `StallWatch`
   in `main` logs any update of 250 ms or more. The tray item is
   fastframe-tray (ksni on Linux, tray-icon on Windows and macOS; on macOS
-  made with the first window and pumped by `fastframe_tray::idle` while none
-  exists), and `src/macos.rs` hands its menu events to `fastframe_tray::claim_menu_event` first.
+  made with the first window and served by fastframe-shell's headless
+  sleep while none exists), and `src/macos.rs` hands its menu events to `fastframe_tray::claim_menu_event` first.
   The process Dock icon and unread badge use fastframe-dock; a Cargo run
   gets the embedded icon, while a packaged app keeps its bundle icon. The
   unread-chat count stays in ZapFast and survives window replacement.
@@ -634,6 +665,10 @@ protocol. These notes are for coding agents and new contributors.
   recipient. Never promote a group from one reader, apply a receipt to earlier
   messages, or infer a historical audience from current membership. History
   trusts the phone's aggregate status, not a partial `user_receipt` list.
+  An edit goes out under a stanza id of its own, and receipts may name only
+  that id: `edit_ids` maps it to the edited message, for edits made here or
+  on another of our devices (live or from history), and moves any receipts
+  that arrived first. Learning an edit's id never gives a message an audience.
 - The app lock (`src/app_lock.rs`, `ui/lock.rs`) is a local screen lock, not
   encryption, and independent of the locked-chats code. Settings keep only a
   salted PBKDF2 verifier, checked and made on a thread. While locked,
@@ -676,9 +711,14 @@ protocol. These notes are for coding agents and new contributors.
   one it cannot open is not filed.
   Count-only diagnostics can distinguish malformed snapshots from storage failures.
 - Scrolling comes from fastframe-scroll: `App::scrolling.apply` runs first
-  in each unlocked frame and sets the wheel step (120 points a notch), and on
-  Linux scales touchpad gestures, glides after the lift, and holds a gesture
-  to its axis (Shift turns it sideways). `App::route_scroll` then keeps a
+  in each unlocked frame and sets the wheel step (Chrome's: 120 points a
+  notch on Linux, 100 on Windows, 40 a line on macOS), and on Linux glides
+  touchpad gestures after the lift and holds them to their axis (Shift turns
+  them sideways). The egui fork scrolls a Wayland touchpad as far as GTK 4
+  (emilk/egui#8985), so fastframe-scroll no longer scales it. egui's own
+  kinetic scrolling and rubber-banding apply only to drags and to macOS
+  trackpads, which report their source; Linux wheels and glides stop at the
+  edge. `App::route_scroll` then keeps a
   gesture, glide included, with the pane it began over (`ScrollRoute`, #274),
   asking `Scrolling::gliding`; the image preview pans with a touchpad and
   zooms with a wheel by `Scrolling::from_trackpad`.
@@ -765,6 +805,13 @@ A release is not finished when the tag is pushed. Do these in order:
    file as the release description, and a stable tag without it fails. Link
    screenshots at the release's asset URLs
    (`https://github.com/crmne/zapfast/releases/download/vX.Y.Z/NAME.png`).
+   In the same commit, set `zapfast_version` in `docs/_config.yml` and the
+   version menu in `docs/_data/versions.yml` to the new version. The site's
+   `/` is built from the newest release tag and published when the release
+   is, by which time its files exist, so the tag's docs must already name
+   it; a version set after tagging only reaches `/next/` until the release
+   after. The menu lists only the current version, which points to
+   `/download/`, and the Changelog link; do not add older versions to it.
    Run the full checks, commit, and push `main`. Before tagging, verify the
    release commit is reachable from `origin/main` so the binaries report the
    right version and the release contains the canonical history.
@@ -773,12 +820,10 @@ A release is not finished when the tag is pushed. Do these in order:
 3. Upload the screenshots to the release as assets with the names the notes
    link, then open the published release and check the text, every image,
    and every download link. Never leave generated placeholder notes.
-4. After the release files exist, update both `zapfast_version` in
-   `docs/_config.yml` and the version menu in `docs/_data/versions.yml`.
-   The menu lists only the current version, which points to `/download/`,
-   and the Changelog link; do not add older versions to it. Never point the
-   download page at files that do not exist yet. Set `release_asset_prefix` to
-   `zapfast` and `release_app_name` to `ZapFast` only once those assets exist.
+4. Once the release is published, open zapfast.rocks and check that the
+   download page offers the new version and every download link loads. Set
+   `release_asset_prefix` to `zapfast` and `release_app_name` to `ZapFast`
+   only once those assets exist.
 5. Update the AUR packages from the templates in `packaging/arch/`. The shared
    packaging workflow generates versions, hashes and `.SRCINFO` after the
    release exists, and publishes when `PUBLISH_AUR` and the required secrets

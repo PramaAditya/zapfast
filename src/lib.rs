@@ -16,12 +16,15 @@ pub mod backdrop;
 pub mod backend;
 pub mod bidi;
 pub mod blocking;
+pub mod bounded_image;
 pub mod call_audio;
 pub mod call_diag;
 pub mod call_recording;
 pub mod call_tones;
 pub mod calls;
 pub mod camera;
+#[cfg(target_os = "linux")]
+pub mod clipboard;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;
@@ -31,6 +34,7 @@ pub mod group_admin;
 pub mod i18n;
 pub mod image_cache;
 pub mod image_preview;
+pub mod ime;
 pub mod lottie;
 #[cfg(target_os = "macos")]
 pub mod macos;

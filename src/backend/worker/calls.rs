@@ -247,8 +247,24 @@ impl Worker {
         update
     }
 
-    /// Whether a call is already up, which every entry point refuses to double.
+    /// Ends the call ringing here if its ring lapsed with no word of its end (see
+    /// [`calls::Call::ring_lapsed`]), filing it as missed, so it no longer holds the call slot.
+    pub(super) fn let_lapsed_ring_go(&mut self) {
+        let now = std::time::Instant::now();
+        let update = self
+            .call
+            .as_mut()
+            .filter(|runtime| runtime.call.ring_lapsed(now))
+            .and_then(|runtime| runtime.call.lapse_ring());
+        if let Some(update) = update {
+            self.emit_call(update);
+        }
+    }
+
+    /// Whether a call is already up, which every entry point refuses to double. A ring that lapsed
+    /// is let go first: it is not a call, and it must not refuse every one that follows.
     pub(super) fn call_busy(&mut self) -> bool {
+        self.let_lapsed_ring_go();
         if self.call.is_some() {
             log::warn!("[CALL] refusing a new call: one is already up");
             return true;
@@ -293,14 +309,17 @@ impl Worker {
         }
         if !callable_chat(&chat) {
             log::warn!("[CALL] refusing a call to a chat that is neither a person nor a group");
-            self.emit(Event::Error("Calls are one to one only".to_owned()));
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "Calls are one to one only").into_owned(),
+            ));
             self.emit_call(placing.not_placed());
             return;
         }
         let Some(client) = self.client.clone() else {
             log::warn!("[CALL] cannot start a call: WhatsApp is not connected");
             self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
+                crate::i18n::gettext(self.locale, "ZapFast is not connected to WhatsApp")
+                    .into_owned(),
             ));
             self.emit_call(placing.not_placed());
             return;
@@ -350,9 +369,10 @@ impl Worker {
             }
             Err(error) => {
                 log::error!("[CALL] could not start the call: {error}");
-                self.emit(Event::Error(format!(
-                    "The call could not be started: {error}"
-                )));
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "The call could not be started: {error}")
+                        .replace("{error}", &error.to_string()),
+                ));
                 self.emit_call(placing.not_placed());
             }
         }
@@ -527,7 +547,8 @@ impl Worker {
         let Some(client) = self.client.clone() else {
             log::warn!("[CALL] cannot start a call: WhatsApp is not connected");
             self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
+                crate::i18n::gettext(self.locale, "ZapFast is not connected to WhatsApp")
+                    .into_owned(),
             ));
             self.emit_call(placing.not_placed());
             return;
@@ -581,9 +602,10 @@ impl Worker {
             }
             Err(error) => {
                 log::error!("[CALL] could not start the group call: {error}");
-                self.emit(Event::Error(format!(
-                    "The call could not be started: {error}"
-                )));
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "The call could not be started: {error}")
+                        .replace("{error}", &error.to_string()),
+                ));
                 self.emit_call(placing.not_placed());
             }
         }
@@ -619,7 +641,8 @@ impl Worker {
         let Some(client) = self.client.clone() else {
             log::warn!("[CALL] cannot join a call link: WhatsApp is not connected");
             self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
+                crate::i18n::gettext(self.locale, "ZapFast is not connected to WhatsApp")
+                    .into_owned(),
             ));
             self.emit_call(placing.not_placed());
             return;
@@ -671,15 +694,26 @@ impl Worker {
             }
             Err(error) => {
                 log::error!("[CALL] could not join the call link: {error}");
-                self.emit(Event::Error(format!(
-                    "The call link could not be joined: {error}"
-                )));
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "The call link could not be joined: {error}")
+                        .replace("{error}", &error.to_string()),
+                ));
                 self.emit_call(placing.not_placed());
             }
         }
     }
 
     pub(super) async fn answer_call(&mut self) {
+        // A second Accept that arrived while the first was being answered finds the offer already
+        // spent. The call it names is the one just picked up, so it is not ours to fail.
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|runtime| !runtime.call.answerable())
+        {
+            log::info!("[CALL] ignoring an answer for a call that is no longer ringing");
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -712,9 +746,13 @@ impl Worker {
                     Err(error) => {
                         log::error!("[CALL] could not answer the call: {error}");
                         let update = runtime.call.abandon(&client).await;
-                        self.emit(Event::Error(format!(
-                            "The call could not be answered: {error}"
-                        )));
+                        self.emit(Event::Error(
+                            crate::i18n::gettext(
+                                self.locale,
+                                "The call could not be answered: {error}",
+                            )
+                            .replace("{error}", &error.to_string()),
+                        ));
                         Some(update)
                     }
                 }
@@ -873,12 +911,13 @@ impl Worker {
             None => None,
         };
         if let Some(error) = refused {
-            self.emit(Event::Error(format!(
-                "The call link could not be joined: {error}"
-            )));
+            self.emit(Event::Error(
+                crate::i18n::gettext(self.locale, "The call link could not be joined: {error}")
+                    .replace("{error}", &error.to_string()),
+            ));
         }
         if let Some(refusal) = group_refused {
-            self.emit(Event::Error(group_refusal_text(&refusal)));
+            self.emit(Event::Error(group_refusal_text(self.locale, &refusal)));
         }
         if let Some(update) = update {
             self.emit_call(update);
@@ -1189,6 +1228,8 @@ impl Worker {
     /// The fresh list is also published when it changed, so a device that came or went shows up in
     /// the pickers without anyone pressing anything.
     pub(super) async fn reconcile_call(&mut self) {
+        // A ring whose end never arrived goes on the heartbeat too, so its surface does not stay up.
+        self.let_lapsed_ring_go();
         if self
             .call
             .as_ref()
@@ -1746,6 +1787,12 @@ impl Worker {
         if entry.chat.is_empty() || entry.call_id.is_empty() || entry.timestamp <= 0 {
             return;
         }
+        // Nobody calls themselves: a person's call under our own chat
+        // named us for the other side.
+        if !entry.group && self.is_me(&entry.chat) {
+            log::debug!("[CALL] not filing a call under our own chat");
+            return;
+        }
         let id = format!("{}{}", crate::model::CALL_ENTRY_PREFIX, entry.call_id);
         match self
             .archive
@@ -1808,6 +1855,41 @@ impl Worker {
             complete: false,
         });
         self.emit_chat(&entry.chat);
+    }
+
+    /// Removes the call entries earlier versions filed under our own chat,
+    /// where a call log record that listed us beside the person called put
+    /// them (#919). Nobody calls themselves, so none of them belongs there;
+    /// the phone's own call-log messages are left alone.
+    pub(super) fn drop_own_chat_calls(&mut self) {
+        let Some(me) = self.me_pn.clone().or_else(|| self.me_lid.clone()) else {
+            return;
+        };
+        let chat = self.canonical_str(&me);
+        let ids = match self.archive.local_call_entries(&chat) {
+            Ok(ids) => ids,
+            Err(error) => {
+                log::warn!("[CALL] our own chat's call entries could not be read: {error}");
+                return;
+            }
+        };
+        if ids.is_empty() {
+            return;
+        }
+        log::info!(
+            "[CALL] removing {} call entries from our own chat",
+            ids.len()
+        );
+        for id in ids {
+            match self.archive.delete_message(&chat, &id) {
+                Ok(_) => self.emit(Event::MessageDeleted {
+                    chat: chat.clone(),
+                    id,
+                }),
+                Err(error) => log::warn!("[CALL] a call entry in our own chat stays: {error}"),
+            }
+        }
+        self.emit_chat(&chat);
     }
 
     /// Removes ZapFast's own entries for a call once the phone's own message
@@ -1906,7 +1988,7 @@ impl Worker {
             caller: None,
             call_id: call.call_id.clone(),
             from_me: false,
-            timestamp: call.timestamp.timestamp(),
+            timestamp: call.timestamp.as_secs(),
             video: false,
             status: calls::CallOutcome::Missed,
             duration: 0,
@@ -1942,15 +2024,18 @@ impl Worker {
                 Some(creator) => self.canonical(&creator.to_non_ad()),
                 None => return,
             },
-            // Our own call: the other side is its participant.
+            // Our own call: the other side is its participant. The record
+            // can list us too, and a call filed under us lands in "Message
+            // yourself" (#919).
             (None, true) => match record
                 .participants
                 .iter()
                 .filter_map(|participant| participant.user_jid.as_deref())
                 .filter_map(|jid| jid.parse::<Jid>().ok())
-                .next()
+                .map(|peer| self.canonical(&peer.to_non_ad()))
+                .find(|peer| !self.is_me(peer))
             {
-                Some(peer) => self.canonical(&peer.to_non_ad()),
+                Some(peer) => peer,
                 None => return,
             },
         };
@@ -2111,11 +2196,12 @@ async fn discover_devices() -> calls::DeviceList {
 
 /// What the window says when the call service refused a group call we started. The plain words
 /// are a catalog key the window translates; any other refusal keeps the generic failure.
-fn group_refusal_text(refusal: &calls::GroupRefusal) -> String {
+fn group_refusal_text(locale: crate::i18n::Locale, refusal: &calls::GroupRefusal) -> String {
     if refusal.not_enabled {
         calls::GROUP_CALLS_NOT_ENABLED.to_owned()
     } else {
-        format!("The call could not be started: {}", refusal.detail)
+        crate::i18n::gettext(locale, "The call could not be started: {detail}")
+            .replace("{detail}", &refusal.detail)
     }
 }
 
@@ -2145,6 +2231,60 @@ fn rings_in(chat: &str, group: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call that rang here and whose end never arrived must not keep the account busy: the next
+    /// offer would be refused at once, and the caller would hear one ring and the call drop.
+    #[test]
+    fn a_ring_whose_end_never_came_does_not_refuse_the_next_call() {
+        use crate::calls::test_offers::{GROUP, group_offer};
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let mut call = Call::ringing(GROUP.to_owned(), Box::new(group_offer(Vec::new())), false);
+        call.rang_ago(calls::RING_LIMIT - std::time::Duration::from_secs(5));
+        worker.call = Some(CallRuntime::new(call, None));
+
+        // Still ringing: a second offer meets a busy account.
+        assert!(
+            worker.call_busy(),
+            "a call that is still ringing holds the slot"
+        );
+
+        // Rung past any offer with no word of its end: the slot is free again.
+        if let Some(runtime) = worker.call.as_mut() {
+            runtime
+                .call
+                .rang_ago(calls::RING_LIMIT + std::time::Duration::from_secs(1));
+        }
+        assert!(!worker.call_busy(), "a lapsed ring frees the slot");
+        assert!(worker.call.is_none());
+        let ended = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Call(update) => Some(update),
+                _ => None,
+            })
+            .expect("the window hears the ring ended");
+        assert_eq!(ended.phase, calls::CallPhase::Failed);
+        assert_eq!(ended.outcome, Some(calls::CallOutcome::Missed));
+    }
+
+    /// A second Accept clicked while the first answer was on its way reaches the worker after the
+    /// call is up. It leaves that call alone: no error, no teardown, no update (#1024).
+    #[tokio::test]
+    async fn a_second_answer_leaves_the_answered_call_up() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        let call = Call::test_answered(crate::calls::test_offers::GROUP);
+        worker.call = Some(CallRuntime::new(call, None));
+        worker.answer_call().await;
+        let call = &worker.call.as_ref().expect("the call is still here").call;
+        assert_eq!(call.phase(), calls::CallPhase::Accepted);
+        let events: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Error(_) | Event::Call(_))),
+            "nothing is reported for an answer that came twice"
+        );
+    }
 
     /// A group call reaches the window under the app's own ids, without our own roster entry, and
     /// is filed in its group, under the member who rang, once it is over.
@@ -2620,6 +2760,98 @@ mod tests {
             !stored.contains("4917000000001") && !stored.contains("4917000000002"),
             "only the number is kept: {stored}"
         );
+    }
+
+    /// The phone's record of our own call can list this account beside the person called: the
+    /// call is filed under that person, never under "Message yourself", and a record naming
+    /// nobody else is not filed at all (#919).
+    #[tokio::test]
+    async fn our_own_call_is_filed_under_the_person_called_not_ourselves() {
+        use wa::call_log_record::{CallResult, ParticipantInfo};
+        let me = "4917000000001@s.whatsapp.net";
+        let peer = "4917000000002@s.whatsapp.net";
+        let person = |jid: &str| {
+            let mut info = ParticipantInfo::default();
+            info.user_jid = Some(jid.to_owned());
+            info.call_result = Some(CallResult::CONNECTED);
+            info
+        };
+        let record = |people: &[&str]| {
+            let mut record = wa::CallLogRecord::default();
+            record.call_result = Some(CallResult::CONNECTED);
+            record.duration = Some(7);
+            record.start_time = Some(1_700_000_000);
+            record.participants = people.iter().map(|jid| person(jid)).collect();
+            record
+        };
+        let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+        worker.me_pn = Some(me.to_owned());
+        worker.me_lid = Some("200000000000009@lid".to_owned());
+        worker.call_log_entry(
+            "CALLOWN1",
+            None,
+            Some(true),
+            &record(&["4917000000001:9@s.whatsapp.net", peer]),
+        );
+        worker.call_log_entry(
+            "CALLOWN2",
+            None,
+            Some(true),
+            &record(&["200000000000009@lid", me]),
+        );
+        let filed = worker.archive.call_log(10).unwrap();
+        assert_eq!(filed.len(), 1, "{filed:?}");
+        assert_eq!(filed[0].chat, peer);
+        assert!(filed[0].from_me);
+    }
+
+    /// Call entries an earlier version filed under our own chat are removed
+    /// when we connect; the phone's own call messages there, and entries in
+    /// other chats, stay (#919).
+    #[tokio::test]
+    async fn call_entries_filed_under_our_own_chat_are_removed() {
+        use crate::model::{CallStatus, Content, Delivery, Message};
+        let me = "4917000000001@s.whatsapp.net";
+        let peer = "4917000000002@s.whatsapp.net";
+        let call = |chat: &str, id: &str| Message {
+            id: id.to_owned(),
+            chat: chat.to_owned(),
+            sender: me.to_owned(),
+            sender_name: None,
+            from_me: true,
+            timestamp: 1_700_000_000,
+            history_order: None,
+            content: Content::Call {
+                video: false,
+                status: CallStatus::Answered,
+                duration: 7,
+                group: false,
+                participants: None,
+            },
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+        worker.me_pn = Some(me.to_owned());
+        let local = format!("{}OWN1", crate::model::CALL_ENTRY_PREFIX);
+        for (chat, id) in [(me, local.as_str()), (me, "PHONE1"), (peer, local.as_str())] {
+            worker.ensure_chat(chat, None);
+            worker
+                .archive
+                .insert_message(&call(chat, id), None)
+                .unwrap();
+        }
+        worker.drop_own_chat_calls();
+        assert!(worker.archive.message(me, &local).unwrap().is_none());
+        assert!(worker.archive.message(me, "PHONE1").unwrap().is_some());
+        assert!(worker.archive.message(peer, &local).unwrap().is_some());
     }
 
     /// A group call this device handled is filed with how many people were on it. One answered

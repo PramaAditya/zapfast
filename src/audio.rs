@@ -623,12 +623,30 @@ fn decode_file(path: &Path) -> Result<Vec<f32>, String> {
     }
     let file =
         std::fs::File::open(path).map_err(|error| format!("Could not read the audio: {error}"))?;
-    let decoder = rodio::Decoder::new(std::io::BufReader::new(file))
+    // From a file, so the decoder knows its length and may seek: an M4A whose
+    // index (moov) follows its audio, as many recorders write it, needs both.
+    let decoder = rodio::Decoder::try_from(file)
         .map_err(|error| format!("Could not decode the audio: {error}"))?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();
-    let interleaved: Vec<f32> = decoder.collect();
+    // As for OGG/Opus, the decoded length is bounded, not the file's. The
+    // budget is fixed, an hour of 48 kHz stereo, whatever rate and channels
+    // the file claims: a file at a higher rate or with more channels gets a
+    // shorter time, never more memory.
+    let limit = voice::RATE as usize * 2 * voice::LONGEST_CLIP_SECONDS as usize;
+    let interleaved: Vec<f32> = decoder.take(limit + 1).collect();
+    if interleaved.len() > limit || too_long(interleaved.len(), channels, rate) {
+        return Err("Could not decode the audio: it is too long to play".to_owned());
+    }
     Ok(voice::mono_at_rate(&interleaved, channels, rate))
+}
+
+/// Whether `samples` interleaved over `channels` at `rate` last longer than
+/// `voice::LONGEST_CLIP_SECONDS`. The sample budget alone lets a low-rate
+/// file through, and resampling it to 48 kHz would multiply it.
+fn too_long(samples: usize, channels: u16, rate: u32) -> bool {
+    let frames = samples as u64 / u64::from(channels.max(1));
+    frames > u64::from(rate) * voice::LONGEST_CLIP_SECONDS
 }
 
 type Outcome = Arc<Mutex<Option<Result<Vec<f32>, String>>>>;
@@ -1047,6 +1065,17 @@ pub fn recording_path(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_low_rate_file_is_bounded_by_its_time_not_its_samples() {
+        let hour = voice::LONGEST_CLIP_SECONDS as usize;
+        assert!(!too_long(48_000 * 2 * hour, 2, 48_000));
+        assert!(too_long(48_000 * 2 * hour + 2, 2, 48_000));
+        // Within the sample budget, but four hours at 8 kHz once resampled.
+        assert!(too_long(48_000 * 2 * hour, 2, 8_000));
+        assert!(too_long(48_000, 1, 1));
+        assert!(!too_long(48_000, 1, 48_000));
+    }
 
     /// A stepped recorder keeps recording, but its levels stop asking the
     /// window for frames of their own; unstepped, they ask again.
@@ -1620,5 +1649,26 @@ mod tests {
             heard.len()
         );
         assert!(levels.len() >= 15, "{}", levels.len());
+    }
+
+    /// An M4A whose index (moov) follows its audio, as many recorders and
+    /// ffmpeg write one, decodes: the decoder seeks to the index.
+    #[test]
+    fn an_m4a_with_its_index_after_the_audio_decodes() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/audio/index-at-end.m4a"
+        ));
+        let bytes = std::fs::read(path).expect("fixture");
+        let at = |atom: &[u8]| bytes.windows(4).position(|window| window == atom);
+        assert!(
+            at(b"moov") > at(b"mdat"),
+            "the fixture keeps its index last"
+        );
+        let samples = decode_file(path).expect("decodes");
+        // Half a second of a 440 Hz tone, give or take the encoder's padding.
+        let seconds = samples.len() as f64 / f64::from(voice::RATE);
+        assert!((0.4..0.7).contains(&seconds), "{seconds}");
+        assert!(samples.iter().any(|sample| sample.abs() > 0.05));
     }
 }
